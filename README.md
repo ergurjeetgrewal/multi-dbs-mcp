@@ -208,4 +208,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Pull requests target **`main-dev`**.
 
 ## Security
 
-Report vulnerabilities privately — see [SECURITY.md](SECURITY.md).
+Report vulnerabilities via GitHub private reporting, or email **gurgrewal143@gmail.com** if that is unavailable — see [SECURITY.md](SECURITY.md).

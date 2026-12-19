@@ -12,6 +12,8 @@ Use GitHub’s **private vulnerability reporting** for this repository:
 
 https://github.com/ergurjeetgrewal/multi-dbs-mcp/security/advisories/new
 
+If you cannot use that form, email **gurgrewal143@gmail.com** instead.
+
 Include as much detail as you can (affected version/commit, reproduction steps, impact).
 
 We aim to acknowledge reports within **7 days** and to share an initial assessment or remediation plan within **14 days**. Timing may vary with severity and complexity.
