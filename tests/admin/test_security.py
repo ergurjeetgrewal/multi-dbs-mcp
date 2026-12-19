@@ -59,3 +59,20 @@ def test_origin_and_csrf_validation():
 def test_evil_host_rejected():
     req = _request({"host": "evil.example", "origin": "http://evil.example"})
     assert not request_host_allowed(req)
+
+
+def test_malformed_origin_rejected():
+    req = _request({"host": "127.0.0.1:8000", "origin": "http://[bad"})
+    assert not origin_allowed(req)
+
+
+def test_non_ascii_csrf_rejected():
+    token = "csrf-token-value"
+    req = _request(
+        {
+            "host": "127.0.0.1:8000",
+            "origin": "http://127.0.0.1:8000",
+            "cookie": f"db_mcp_admin_csrf={token}",
+        }
+    )
+    assert validate_mutating_request(req, "é") is not None

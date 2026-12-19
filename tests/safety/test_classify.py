@@ -27,3 +27,8 @@ def test_quoted_and_commented_admin_funcs():
 
 def test_explain_analyze_option_list():
     assert classify_sql("EXPLAIN (ANALYZE TRUE) INSERT INTO t VALUES (1)").sql_class == "write"
+
+
+def test_admin_token_inside_string_literal_not_admin():
+    assert classify_sql("SELECT '\"setval\"(' AS s FROM t LIMIT 1").sql_class == "read"
+    assert classify_sql("SELECT $$setval($$ AS s").sql_class == "read"

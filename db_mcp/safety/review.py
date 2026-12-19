@@ -1,4 +1,5 @@
 from __future__ import annotations
+import copy
 import hashlib
 import json
 import re
@@ -136,7 +137,7 @@ class ReviewRecord:
             'fingerprint': self.fingerprint,
             'sql_preview': sql_preview(self.sql),
             'params_preview': params_preview(self.params),
-            'params': list(self.params) if self.params is not None else None,
+            'params': copy.deepcopy(self.params) if self.params is not None else None,
             'approval_required': self.approval_required,
             'approved': self.approval_token is not None or (self.verdict == 'allow' and (not self.approval_required)),
             'consumed': self.consumed,
@@ -241,7 +242,7 @@ class ReviewStore:
             if rec.verdict == 'deny':
                 raise ReviewError('Review verdict is deny; cannot execute')
             if rec.consumed:
-                raise ReviewError('This review_id was already executed once')
+                raise ReviewError('This review_id was already claimed for execution once')
             if rec.approval_required:
                 if not approval_token or approval_token != rec.approval_token:
                     raise ReviewError('Valid approval_token required. Call approve_review first.')
@@ -275,7 +276,7 @@ def build_review_record(
     if decision.verdict == 'allow' and (not env in review_cfg.require_approval_for_environments):
         approval_required = False
     now = time.time()
-    bound = list(params) if params is not None else None
+    bound = copy.deepcopy(params) if params is not None else None
     return ReviewRecord(
         review_id=new_review_id(),
         connection_ref=connection_ref,

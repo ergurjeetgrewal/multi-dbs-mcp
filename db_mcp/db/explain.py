@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from typing import Any
 from db_mcp.db.adapters import adapter_for
-from db_mcp.safety.classify import classify_sql
+from db_mcp.safety.classify import EXPLAIN_ANALYZE_RE, classify_sql
 from db_mcp.safety.guards import ExplainGateConfig, GuardDecision, statement_count
 from db_mcp.models import ResolvedConnection
 from db_mcp.safety.scrub import safe_error_message
@@ -18,8 +18,6 @@ class ExplainResult:
     raw_preview: str | None = None
     error: str | None = None
 
-_EXPLAIN_ANALYZE_RE = re.compile(r'^\s*EXPLAIN\s+ANALYZE\b', re.I)
-
 def _validate_explain_sql(sql: str) -> str | None:
     text = (sql or '').strip()
     if not text:
@@ -27,7 +25,7 @@ def _validate_explain_sql(sql: str) -> str | None:
     if statement_count(text) > 1:
         return 'Multiple statements are not allowed for EXPLAIN'
     cleaned = strip_leading_trivia(strip_sql_comments(text))
-    if _EXPLAIN_ANALYZE_RE.match(cleaned):
+    if EXPLAIN_ANALYZE_RE.match(cleaned):
         return 'EXPLAIN ANALYZE is not allowed on the plan-only path'
     classification = classify_sql(text)
     if classification.sql_class in ('ddl', 'admin', 'write', 'unknown'):

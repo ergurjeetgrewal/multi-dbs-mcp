@@ -62,12 +62,18 @@ def origin_allowed(request: Request) -> bool:
     referer = request.headers.get("referer")
     host = request.headers.get("host") or ""
     if origin:
-        parsed = urlparse(origin)
+        try:
+            parsed = urlparse(origin)
+        except ValueError:
+            return False
         return is_loopback_host_header(parsed.netloc or "") or (
             bool(host) and (parsed.netloc or "").lower() == host.lower()
         )
     if referer:
-        parsed = urlparse(referer)
+        try:
+            parsed = urlparse(referer)
+        except ValueError:
+            return False
         return is_loopback_host_header(parsed.netloc or "") or (
             bool(host) and (parsed.netloc or "").lower() == host.lower()
         )
@@ -100,7 +106,18 @@ def validate_mutating_request(request: Request, form_csrf: str | None) -> str | 
         return "Rejected: Origin/Referer is not allowed for Admin mutations."
     cookie = request.cookies.get(_CSRF_COOKIE) or ""
     submitted = (form_csrf or "").strip()
-    if not cookie or not submitted or not hmac.compare_digest(cookie, submitted):
+    if not cookie or not submitted:
+        return "Rejected: invalid CSRF token. Reload the Admin page and retry."
+    # compare_digest raises TypeError for non-ASCII str on some Python builds.
+    try:
+        cookie.encode("ascii")
+        submitted.encode("ascii")
+    except UnicodeEncodeError:
+        return "Rejected: invalid CSRF token. Reload the Admin page and retry."
+    try:
+        if not hmac.compare_digest(cookie, submitted):
+            return "Rejected: invalid CSRF token. Reload the Admin page and retry."
+    except (TypeError, ValueError):
         return "Rejected: invalid CSRF token. Reload the Admin page and retry."
     return None
 

@@ -55,3 +55,46 @@ def test_quoted_proc_not_prefix_only():
     cfg = AllowlistConfig(enabled=True, deny_unknown_procedures=True, procedures=('safe',))
     decision = evaluate_procedure_allowlist('CALL "safe""extra"()', cfg=cfg)
     assert not decision.allowed
+
+
+def test_exec_without_parens_denied():
+    cfg = AllowlistConfig(enabled=True, deny_unknown_procedures=True, procedures=())
+    assert extract_procedure_name("EXEC dangerous 1") == "dangerous"
+    decision = evaluate_procedure_allowlist("EXEC dangerous 1", cfg=cfg)
+    assert not decision.allowed
+    allow = AllowlistConfig(enabled=True, deny_unknown_procedures=True, procedures=("ok",))
+    assert evaluate_procedure_allowlist("EXEC ok", cfg=allow).allowed
+
+
+def test_unparseable_call_denied():
+    cfg = AllowlistConfig(enabled=True, deny_unknown_procedures=True, procedures=())
+    decision = evaluate_procedure_allowlist("EXEC !!!", cfg=cfg)
+    assert not decision.allowed
+
+
+def test_redact_quoted_sensitive_alias():
+    cols = ["public_value"]
+    rows = [["hunter2"]]
+    cfg = RedactionConfig(enabled=True)
+    _, out_rows, changed = redact_result(
+        cols,
+        rows,
+        cfg=cfg,
+        sql='SELECT "password" AS "public_value" FROM users LIMIT 1',
+    )
+    assert changed
+    assert out_rows[0][0] == "***"
+
+
+def test_later_alias_does_not_drop_sensitive():
+    cols = ["x"]
+    rows = [["secret"]]
+    cfg = RedactionConfig(enabled=True)
+    _, out_rows, changed = redact_result(
+        cols,
+        rows,
+        cfg=cfg,
+        sql="SELECT password AS x, username AS x FROM users LIMIT 1",
+    )
+    assert changed
+    assert out_rows[0][0] == "***"

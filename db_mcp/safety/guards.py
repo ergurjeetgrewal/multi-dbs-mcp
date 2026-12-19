@@ -8,7 +8,7 @@ from typing import Any, Literal
 import sqlparse
 from sqlparse.sql import Statement
 from db_mcp.safety.classify import SqlClass
-from db_mcp.safety.sql_text import strip_sql_comments
+from db_mcp.safety.sql_text import blank_sql_string_literals, strip_sql_comments
 ExplainMode = Literal['off', 'when_no_limit', 'always']
 
 @dataclass(frozen=True)
@@ -72,7 +72,12 @@ class GuardDecision:
     code: str
     message: str
     details: dict[str, Any] = field(default_factory=dict)
-_LIMIT_RE = re.compile(r'\bLIMIT\s+\d+|\bTOP\s+\(?\d+\)?|\bFETCH\s+(FIRST|NEXT)\s+\d+|\bOFFSET\s+\d+\s+ROWS\s+FETCH\b', re.I)
+# Digit or common bind placeholders (%s, :name, $1, ?).
+_BIND = r'(?:\d+|%[sd]|:\w+|\$\d+|\?)'
+_LIMIT_RE = re.compile(
+    rf'\bLIMIT\s+{_BIND}|\bTOP\s+\(?{_BIND}\)?|\bFETCH\s+(FIRST|NEXT)\s+{_BIND}|\bOFFSET\s+{_BIND}\s+ROWS\s+FETCH\b',
+    re.I,
+)
 # Match projection wildcards (SELECT *, t.*, or after aliased columns).
 _SELECT_STAR_RE = re.compile(
     r'\bSELECT\b(?P<body>[\s\S]*?)\bFROM\b|\bSELECT\b(?P<body2>[\s\S]*)$',
@@ -88,7 +93,8 @@ def has_row_limit(sql: str) -> bool:
     return bool(_LIMIT_RE.search(_sql_for_shape(sql)))
 
 def has_select_star(sql: str) -> bool:
-    text = _sql_for_shape(sql)
+    # Blank string literals so '*' in a value is not treated as SELECT *.
+    text = blank_sql_string_literals(_sql_for_shape(sql))
     m = _SELECT_STAR_RE.search(text)
     if not m:
         return False

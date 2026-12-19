@@ -5,7 +5,12 @@ from typing import Literal
 import sqlparse
 from sqlparse.sql import Statement
 from sqlparse.tokens import DDL, DML, Keyword
-from db_mcp.safety.sql_text import normalize_sql_for_patterns, strip_leading_trivia, strip_sql_comments
+from db_mcp.safety.sql_text import (
+    blank_sql_string_literals,
+    normalize_sql_for_patterns,
+    strip_leading_trivia,
+    strip_sql_comments,
+)
 
 SqlClass = Literal['read', 'write', 'ddl', 'admin', 'unknown']
 _CLASS_RANK: dict[SqlClass, int] = {'read': 10, 'write': 20, 'ddl': 30, 'unknown': 40, 'admin': 50}
@@ -48,7 +53,7 @@ _QUOTED_ADMIN_CALL = re.compile(
 _DDL_STARTERS = {'CREATE', 'ALTER', 'DROP', 'RENAME', 'TRUNCATE', 'COMMENT'}
 _WRITE_STARTERS = {'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'UPSERT', 'CALL', 'EXEC', 'EXECUTE', 'LOAD'}
 _READ_STARTERS = {'SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH', 'VALUES', 'TABLE', 'USE', 'SET', 'BEGIN', 'START', 'COMMIT', 'ROLLBACK'}
-_EXPLAIN_ANALYZE_RE = re.compile(
+EXPLAIN_ANALYZE_RE = re.compile(
     r'^\s*EXPLAIN\s+(?:ANALYZE\b|\([^)]*\bANALYZE\b)',
     re.I,
 )
@@ -60,11 +65,13 @@ class Classification:
     reason: str
 
 def _matches_admin(text: str) -> str | None:
-    normalized = normalize_sql_for_patterns(text)
+    # Blank string literals so '"setval"(' inside a value cannot false-match.
+    # Keep quoted identifiers so "setval"(…) still matches.
+    scan = blank_sql_string_literals(normalize_sql_for_patterns(text))
     for pat in _ADMIN_PATTERNS:
-        if pat.search(normalized) or pat.search(text):
+        if pat.search(scan):
             return pat.pattern
-    if _QUOTED_ADMIN_CALL.search(normalized) or _QUOTED_ADMIN_CALL.search(text):
+    if _QUOTED_ADMIN_CALL.search(scan):
         return 'quoted admin function'
     return None
 
@@ -98,7 +105,7 @@ def _classify_statement(stmt: Statement, flat: str) -> SqlClass:
     if _matches_admin(flat):
         return 'admin'
     cleaned = strip_leading_trivia(strip_sql_comments(flat))
-    if _EXPLAIN_ANALYZE_RE.match(cleaned):
+    if EXPLAIN_ANALYZE_RE.match(cleaned):
         return 'write'
     if re.search(r'\bSELECT\b.+\bINTO\b', flat, re.I | re.S) and (not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', flat, re.I)):
         return 'write'

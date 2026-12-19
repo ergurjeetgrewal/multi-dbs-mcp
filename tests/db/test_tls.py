@@ -15,8 +15,8 @@ def test_postgres_sslmode_default_prefer(monkeypatch):
 
 def test_postgres_honors_pgsslmode(monkeypatch):
     monkeypatch.delenv("DB_MCP_PG_SSLMODE", raising=False)
-    monkeypatch.setenv("PGSSLMODE", "require")
-    assert postgres_sslmode("db.example.com") == "require"
+    monkeypatch.setenv("PGSSLMODE", "verify-full")
+    assert postgres_sslmode("db.example.com") == "verify-full"
 
 
 def test_mysql_ssl_loopback_default_off(monkeypatch):

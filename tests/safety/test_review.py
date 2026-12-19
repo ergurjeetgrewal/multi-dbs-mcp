@@ -47,25 +47,29 @@ def test_params_bound_and_consume_once():
         environment="review",
         review_cfg=cfg,
     )
+    nested = {"name": "alice"}
+    params = [nested, 1]
     rec = build_review_record(
         connection_ref="c1",
         resolved=_resolved(),
         sql="UPDATE users SET name = %s WHERE id = %s",
         decision=decision,
         review_cfg=cfg,
-        params=["alice", 1],
+        params=params,
     )
+    nested["name"] = "mutated"
+    assert rec.params == [{"name": "alice"}, 1]
     store = ReviewStore()
     store.put(rec)
     approved = store.approve(rec.review_id)
     claimed = store.claim_for_execution(rec.review_id, approval_token=approved.approval_token)
-    assert claimed.params == ["alice", 1]
+    assert claimed.params == [{"name": "alice"}, 1]
     assert claimed.consumed is True
     try:
         store.claim_for_execution(rec.review_id, approval_token=approved.approval_token)
         assert False, "expected second claim to fail"
     except Exception as exc:
-        assert "already executed" in str(exc).lower()
+        assert "already claimed" in str(exc).lower()
 
 
 def test_concurrent_claim_runs_once():
