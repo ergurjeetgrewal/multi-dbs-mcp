@@ -1,4 +1,4 @@
-"""Best-effort owner-only permissions for secrets and data dirs (POSIX)."""
+"""Best-effort owner-only permissions for secrets and private data dirs (POSIX)."""
 
 from __future__ import annotations
 
@@ -21,7 +21,15 @@ def chmod_owner_only_dir(path: Path) -> None:
         pass
 
 
-def secure_mkdir(path: Path) -> Path:
+def secure_mkdir(path: Path, *, chmod_existing: bool = False) -> Path:
+    """
+    Create directory; apply 0700 only when newly created (or chmod_existing=True).
+
+    Never silently tighten permissions on an existing shared parent (e.g. a
+    user-supplied DB_MCP_SQLITE_PATH directory).
+    """
+    existed = path.exists()
     path.mkdir(parents=True, exist_ok=True)
-    chmod_owner_only_dir(path)
+    if (not existed) or chmod_existing:
+        chmod_owner_only_dir(path)
     return path

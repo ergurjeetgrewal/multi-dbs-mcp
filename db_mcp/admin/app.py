@@ -35,8 +35,15 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
     store = InfraStore(auth_db, settings)
     p = prefix.rstrip("/")
 
-    def _page(request: Request, title: str, body: str, active: str) -> HTMLResponse:
-        token = csrf_token_for_request(request)
+    def _page(
+        request: Request,
+        title: str,
+        body: str,
+        active: str,
+        *,
+        csrf: str | None = None,
+    ) -> HTMLResponse:
+        token = csrf if csrf is not None else csrf_token_for_request(request)
         resp = HTMLResponse(shell(title, body, email="user", active=active, prefix=p))
         ensure_csrf_cookie(resp, token)
         return resp
@@ -225,13 +232,14 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
         }
 
     async def new_get(request: Request) -> Response:
+        token = csrf_token_for_request(request)
         body = _infra_form(
             action=f"{p}/infras/new",
             values={"is_enabled": True},
             is_new=True,
-            csrf=csrf_token_for_request(request),
+            csrf=token,
         )
-        return _page(request, "New infra", body, "infras")
+        return _page(request, "New infra", body, "infras", csrf=token)
 
     async def new_post(request: Request) -> Response:
         form = await request.form()
@@ -311,7 +319,7 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
           <input type="hidden" name="csrf" value="{escape(csrf)}"/>
           <button class="btn danger" type="submit">{toggle_label}</button>
         </form>"""
-        return _page(request, "Edit infra", body, "infras")
+        return _page(request, "Edit infra", body, "infras", csrf=csrf)
 
     async def edit_post(request: Request) -> Response:
         infra_id = request.path_params["infra_id"]

@@ -33,3 +33,25 @@ def test_redact_sensitive_alias():
     assert changed
     assert out_rows[0][0] == "***"
     assert out_cols == cols
+
+
+def test_redact_ignores_alias_inside_string_literal():
+    cols = ["explanation", "display_name"]
+    rows = [["password AS display_name", "alice"]]
+    cfg = RedactionConfig(enabled=True)
+    _, out_rows, changed = redact_result(
+        cols,
+        rows,
+        cfg=cfg,
+        sql="SELECT 'password AS display_name' AS explanation, display_name FROM users LIMIT 1",
+    )
+    assert not changed
+    assert out_rows[0][1] == "alice"
+
+
+def test_quoted_proc_not_prefix_only():
+    # Doubled quote inside identifier is part of the name (not a prefix allowlist bypass).
+    assert extract_procedure_name('CALL "safe""extra"()') == 'safe"extra'
+    cfg = AllowlistConfig(enabled=True, deny_unknown_procedures=True, procedures=('safe',))
+    decision = evaluate_procedure_allowlist('CALL "safe""extra"()', cfg=cfg)
+    assert not decision.allowed

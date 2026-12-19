@@ -17,9 +17,9 @@ def is_loopback_host(host: str) -> bool:
 def postgres_sslmode(host: str) -> str:
     """
     libpq sslmode. Default prefer (encrypt when server offers).
-    Override with DB_MCP_PG_SSLMODE=disable|allow|prefer|require|verify-ca|verify-full.
+    Override order: DB_MCP_PG_SSLMODE, then standard PGSSLMODE, else prefer.
     """
-    override = _env("DB_MCP_PG_SSLMODE")
+    override = _env("DB_MCP_PG_SSLMODE") or _env("PGSSLMODE")
     if override:
         return override.lower()
     return "prefer"

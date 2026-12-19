@@ -82,11 +82,15 @@ def params_fingerprint(params: list[Any] | None) -> str:
     return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
 
 def sql_preview(sql: str, *, max_len: int | None = None) -> str:
-    """Full SQL for human approval. Optional max_len only for non-approval UI snippets."""
-    flat = ' '.join((sql or '').split())
-    if max_len is None or len(flat) <= max_len:
-        return flat
-    return flat[: max_len - 3] + '...'
+    """
+    Full SQL for human approval — preserve newlines so line comments stay comments.
+
+    Optional max_len only for non-approval UI snippets (still preserves newlines).
+    """
+    text = sql or ''
+    if max_len is None or len(text) <= max_len:
+        return text
+    return text[: max_len - 3] + '...'
 
 def params_preview(params: list[Any] | None) -> str:
     if not params:

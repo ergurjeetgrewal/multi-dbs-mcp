@@ -5,7 +5,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from db_mcp.safety.sql_text import strip_leading_trivia, strip_sql_comments
+from db_mcp.safety.sql_text import blank_sql_literals, strip_leading_trivia, strip_sql_comments
 
 @dataclass(frozen=True)
 class AllowlistConfig:
@@ -70,11 +70,12 @@ def parse_hardening(raw: dict[str, Any] | None) -> HardeningConfig:
     backend = str(au.get('backend') or 'postgres')
     return HardeningConfig(allowlists=AllowlistConfig(enabled=bool(al.get('enabled', True)), deny_unknown_procedures=bool(al.get('deny_unknown_procedures', True)), procedures=procs), redaction=RedactionConfig(enabled=bool(rd.get('enabled', True)), mask=str(rd.get('mask', '***')), column_names=col_tuple, value_patterns=patterns), audit=AuditConfig(enabled=bool(au.get('enabled', True)), backend=backend), circuit_breaker=CircuitBreakerConfig(enabled=bool(cb.get('enabled', True)), error_threshold=int(cb.get('error_threshold', 10)), window_seconds=int(cb.get('window_seconds', 60)), cooldown_seconds=int(cb.get('cooldown_seconds', 30))))
 
-# Bare, bracketed, double-quoted, and backtick identifiers (optional schema prefix).
+# Bare / quoted identifiers; doubled quotes inside "..." / `...` are part of the name.
 _PROC_RE = re.compile(
     r'^\s*(?:CALL|EXEC(?:UTE)?)\s+'
-    r'(?:(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[A-Za-z0-9_]+)\.)*'
-    r'(?:\[([^\]]+)\]|"([^"]+)"|`([^`]+)`|([A-Za-z0-9_]+))',
+    r'(?:(?:\[[^\]]+\]|"(?:[^"]|"")*"|`(?:[^`]|``)*`|[A-Za-z0-9_]+)\.)*'
+    r'(?:\[([^\]]+)\]|"((?:[^"]|"")*)"|`((?:[^`]|``)*)`|([A-Za-z0-9_]+))'
+    r'(?=\s*(?:\(|;|$|,|WITH\b|@))',
     re.I,
 )
 
@@ -83,7 +84,15 @@ def extract_procedure_name(sql: str) -> str | None:
     m = _PROC_RE.match(text)
     if not m:
         return None
-    name = next((g for g in m.groups() if g), '') or ''
+    bracket, dquote, btick, bare = m.groups()
+    if bracket is not None:
+        name = bracket
+    elif dquote is not None:
+        name = dquote.replace('""', '"')
+    elif btick is not None:
+        name = btick.replace('``', '`')
+    else:
+        name = bare or ''
     return name.lower() or None
 
 @dataclass(frozen=True)
@@ -106,9 +115,9 @@ def evaluate_procedure_allowlist(sql: str, *, cfg: AllowlistConfig) -> Allowlist
         return AllowlistDecision(True, 'OK', 'procedure allowlisted', proc)
     return AllowlistDecision(False, 'ALLOWLIST_DENIED', f"Procedure '{proc}' is not on the allowlist (deny unknown CALL/EXEC)", proc)
 
-# Require explicit AS so keyword pairs like "FROM users" are not treated as aliases.
+# Word-boundary AS aliases; scan literal-blanked SQL once.
 _AS_ALIAS_RE = re.compile(
-    r'(?:(?P<qual>[\w]+)\.)?(?P<col>[\w]+)\s+AS\s+(?P<alias>[\w]+)',
+    r'\b(?P<col>[A-Za-z_][\w]*)\s+AS\s+(?P<alias>[A-Za-z_][\w]*)\b',
     re.I,
 )
 
@@ -125,19 +134,20 @@ def sensitive_alias_indexes(sql: str, columns: list[str], *, sensitive_names: se
     Find result columns that alias a sensitive source column, e.g. password AS public_value.
     Heuristic only — computed expressions may still leak.
     """
-    cleaned = strip_sql_comments(sql or '')
+    # Blank literals so 'password AS x' inside strings cannot false-match.
+    cleaned = blank_sql_literals(strip_sql_comments(sql or ''))
+    alias_map: dict[str, str] = {}
+    for m in _AS_ALIAS_RE.finditer(cleaned):
+        alias_map[_normalize_ident(m.group('alias'))] = _normalize_ident(m.group('col'))
     idxs: list[int] = []
     for i, out_name in enumerate(columns):
         out_l = str(out_name).lower()
         if out_l in sensitive_names:
             idxs.append(i)
             continue
-        for m in _AS_ALIAS_RE.finditer(cleaned):
-            alias = _normalize_ident(m.group('alias'))
-            col = _normalize_ident(m.group('col'))
-            if alias == out_l and col in sensitive_names:
-                idxs.append(i)
-                break
+        src = alias_map.get(out_l)
+        if src and src in sensitive_names:
+            idxs.append(i)
     return idxs
 
 def redact_result(

@@ -73,8 +73,12 @@ class GuardDecision:
     message: str
     details: dict[str, Any] = field(default_factory=dict)
 _LIMIT_RE = re.compile(r'\bLIMIT\s+\d+|\bTOP\s+\(?\d+\)?|\bFETCH\s+(FIRST|NEXT)\s+\d+|\bOFFSET\s+\d+\s+ROWS\s+FETCH\b', re.I)
-# Do not use \b after *: * is non-word so "SELECT * FROM" failed the old pattern.
-_SELECT_STAR_RE = re.compile(r'\bSELECT\s+(?:DISTINCT\s+)?(?:[\w"`\[\].]+\s*,\s*)*(?:[\w"`\[\]]+\.)?\*', re.I)
+# Match projection wildcards (SELECT *, t.*, or after aliased columns).
+_SELECT_STAR_RE = re.compile(
+    r'\bSELECT\b(?P<body>[\s\S]*?)\bFROM\b|\bSELECT\b(?P<body2>[\s\S]*)$',
+    re.I,
+)
+_PROJ_STAR_RE = re.compile(r'(?:^|,)\s*(?:[\w]+\s*\.\s*)?\*(?=\s*(?:,|$))', re.I)
 _FROM_RE = re.compile(r'\bFROM\b', re.I)
 
 def _sql_for_shape(sql: str) -> str:
@@ -84,7 +88,12 @@ def has_row_limit(sql: str) -> bool:
     return bool(_LIMIT_RE.search(_sql_for_shape(sql)))
 
 def has_select_star(sql: str) -> bool:
-    return bool(_SELECT_STAR_RE.search(_sql_for_shape(sql)))
+    text = _sql_for_shape(sql)
+    m = _SELECT_STAR_RE.search(text)
+    if not m:
+        return False
+    body = m.group('body') if m.group('body') is not None else m.group('body2')
+    return bool(_PROJ_STAR_RE.search((body or '').strip()))
 
 def has_from_clause(sql: str) -> bool:
     return bool(_FROM_RE.search(_sql_for_shape(sql)))

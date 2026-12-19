@@ -4,6 +4,7 @@ from db_mcp.safety.guards import LimitsConfig, evaluate_shape_guards, has_row_li
 def test_select_star_matches_plain_query():
     assert has_select_star("SELECT * FROM users")
     assert has_select_star("SELECT t.* FROM users t")
+    assert has_select_star("SELECT id AS user_id, u.* FROM users u LIMIT 10")
 
 
 def test_limit_ignores_comment_only():

@@ -21,11 +21,26 @@ def csrf_cookie_name() -> str:
     return _CSRF_COOKIE
 
 
-def is_loopback_host_header(host: str) -> bool:
+def host_header_hostname(host: str) -> str:
+    """Extract hostname from a Host header, including IPv6 literals like [::1]:8000."""
     raw = (host or "").strip().lower()
     if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end > 0:
+            return raw[1:end]
+        return raw.strip("[]")
+    # hostname:port (IPv4 / name) — split only on the last colon when no brackets
+    if raw.count(":") == 1:
+        return raw.split(":", 1)[0]
+    return raw
+
+
+def is_loopback_host_header(host: str) -> bool:
+    hostname = host_header_hostname(host)
+    if not hostname:
         return False
-    hostname = raw.split(":")[0].strip("[]")
     return hostname in ("127.0.0.1", "localhost", "::1") or hostname.endswith(".localhost")
 
 
@@ -36,8 +51,8 @@ def request_host_allowed(request: Request) -> bool:
     allow = (os.environ.get("DB_MCP_ADMIN_HOST_ALLOWLIST") or "").strip()
     if not allow:
         return False
-    hostname = host.split(":")[0].strip("[]").lower()
-    allowed = {h.strip().lower() for h in allow.split(",") if h.strip()}
+    hostname = host_header_hostname(host)
+    allowed = {host_header_hostname(h.strip()) for h in allow.split(",") if h.strip()}
     return hostname in allowed
 
 

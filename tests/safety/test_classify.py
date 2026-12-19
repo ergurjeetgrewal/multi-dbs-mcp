@@ -18,3 +18,12 @@ def test_dangerous_select_functions_are_admin():
 
 def test_plain_select_is_read():
     assert classify_sql("SELECT id FROM users LIMIT 10").sql_class == "read"
+
+
+def test_quoted_and_commented_admin_funcs():
+    assert classify_sql('SELECT "setval"(\'seq\', 1)').sql_class == "admin"
+    assert classify_sql("SELECT setval/**/('seq', 1)").sql_class == "admin"
+
+
+def test_explain_analyze_option_list():
+    assert classify_sql("EXPLAIN (ANALYZE TRUE) INSERT INTO t VALUES (1)").sql_class == "write"

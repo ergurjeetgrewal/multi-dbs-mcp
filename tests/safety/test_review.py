@@ -33,6 +33,13 @@ def test_sql_preview_not_truncated_for_approval():
     assert "..." not in preview
 
 
+def test_sql_preview_preserves_line_comments():
+    sql = "UPDATE users SET is_admin=TRUE WHERE id=1\n-- note\nOR id=2"
+    preview = sql_preview(sql)
+    assert "\n-- note\n" in preview
+    assert preview == sql
+
+
 def test_params_bound_and_consume_once():
     cfg = ReviewConfig()
     decision = review_sql(

@@ -9,7 +9,14 @@ from db_mcp.db.adapters.tls import (
 
 def test_postgres_sslmode_default_prefer(monkeypatch):
     monkeypatch.delenv("DB_MCP_PG_SSLMODE", raising=False)
+    monkeypatch.delenv("PGSSLMODE", raising=False)
     assert postgres_sslmode("db.example.com") == "prefer"
+
+
+def test_postgres_honors_pgsslmode(monkeypatch):
+    monkeypatch.delenv("DB_MCP_PG_SSLMODE", raising=False)
+    monkeypatch.setenv("PGSSLMODE", "require")
+    assert postgres_sslmode("db.example.com") == "require"
 
 
 def test_mysql_ssl_loopback_default_off(monkeypatch):

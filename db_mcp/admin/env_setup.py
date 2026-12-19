@@ -359,8 +359,15 @@ def ensure_env_file(
         new_text += "\n"
     env_path.write_text(new_text, encoding="utf-8")
     chmod_owner_only_file(env_path)
-    chmod_owner_only_dir(root)
-    chmod_owner_only_dir(root / "data")
+    # Only tighten dedicated data/ subdir when we own the layout; never chmod an
+    # existing checkout or shared parent (see secure_mkdir).
+    data_dir = root / "data"
+    if data_dir.is_dir():
+        # Apply 0700 only for ~/.db-mcp style homes, not editable checkouts.
+        from db_mcp.paths import _looks_like_checkout
+
+        if not _looks_like_checkout(root):
+            chmod_owner_only_dir(data_dir)
 
     url_path = persist_admin_url(
         host_value,

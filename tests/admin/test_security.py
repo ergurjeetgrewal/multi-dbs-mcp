@@ -1,6 +1,7 @@
 from starlette.requests import Request
 
 from db_mcp.admin.security import (
+    host_header_hostname,
     is_loopback_host_header,
     origin_allowed,
     request_host_allowed,
@@ -34,6 +35,9 @@ def _request(headers: dict[str, str], cookies: dict[str, str] | None = None) -> 
 def test_loopback_host():
     assert is_loopback_host_header("127.0.0.1:8000")
     assert is_loopback_host_header("localhost")
+    assert is_loopback_host_header("[::1]:8000")
+    assert is_loopback_host_header("[::1]")
+    assert host_header_hostname("[::1]:8000") == "::1"
     assert not is_loopback_host_header("evil.example:8000")
 
 

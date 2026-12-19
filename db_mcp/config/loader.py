@@ -70,9 +70,9 @@ def _resolve_config_path() -> Path:
             Path.cwd() / "config" / "policy.yaml",
             root / "config" / "policy.yaml",
             pkg_parent / "config" / "policy.yaml",
-            packaged_policy,
             Path.cwd() / "config" / "infras.yaml",
             root / "config" / "infras.yaml",
+            packaged_policy,  # last: do not hide user infras/policy files
         ]
     else:
         candidates = [
@@ -81,8 +81,8 @@ def _resolve_config_path() -> Path:
             pkg_parent / "config" / "infras.yaml",
             Path.cwd() / "config" / "policy.yaml",
             root / "config" / "policy.yaml",
-            packaged_policy,
             Path.cwd() / "config" / "connections.yaml",
+            packaged_policy,  # last: do not hide connections.yaml
         ]
     for path in candidates:
         if path.is_file():

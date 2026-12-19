@@ -5,10 +5,15 @@ from typing import Literal
 import sqlparse
 from sqlparse.sql import Statement
 from sqlparse.tokens import DDL, DML, Keyword
-from db_mcp.safety.sql_text import strip_leading_trivia, strip_sql_comments
+from db_mcp.safety.sql_text import normalize_sql_for_patterns, strip_leading_trivia, strip_sql_comments
 
 SqlClass = Literal['read', 'write', 'ddl', 'admin', 'unknown']
 _CLASS_RANK: dict[SqlClass, int] = {'read': 10, 'write': 20, 'ddl': 30, 'unknown': 40, 'admin': 50}
+_ADMIN_FUNCS = (
+    'grant', 'revoke', 'kill', 'load_file', 'openrowset', 'opendatasource', 'dbcc',
+    'backup', 'restore', 'shutdown', 'pg_read_file', 'pg_read_binary_file', 'lo_import',
+    'lo_export', 'pg_ls_dir', 'dblink', 'setval', 'nextval', 'currval',
+)
 _ADMIN_PATTERNS = [
     re.compile(r'\bGRANT\b', re.I),
     re.compile(r'\bREVOKE\b', re.I),
@@ -25,7 +30,6 @@ _ADMIN_PATTERNS = [
     re.compile(r'\bBACKUP\b', re.I),
     re.compile(r'\bRESTORE\b', re.I),
     re.compile(r'\bSHUTDOWN\b', re.I),
-    # Privileged / side-effecting helpers that look like SELECT but must not be free reads
     re.compile(r'\bpg_read_file\s*\(', re.I),
     re.compile(r'\bpg_read_binary_file\s*\(', re.I),
     re.compile(r'\blo_import\s*\(', re.I),
@@ -36,10 +40,18 @@ _ADMIN_PATTERNS = [
     re.compile(r'\bnextval\s*\(', re.I),
     re.compile(r'\bcurrval\s*\(', re.I),
 ]
+# Quoted / delimited spellings: "setval"( or `setval`( or [setval](
+_QUOTED_ADMIN_CALL = re.compile(
+    r'''(?:"|`|\[)(?P<name>''' + '|'.join(_ADMIN_FUNCS) + r''')(?:"|`|\])\s*\(''',
+    re.I,
+)
 _DDL_STARTERS = {'CREATE', 'ALTER', 'DROP', 'RENAME', 'TRUNCATE', 'COMMENT'}
 _WRITE_STARTERS = {'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'UPSERT', 'CALL', 'EXEC', 'EXECUTE', 'LOAD'}
 _READ_STARTERS = {'SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH', 'VALUES', 'TABLE', 'USE', 'SET', 'BEGIN', 'START', 'COMMIT', 'ROLLBACK'}
-_EXPLAIN_ANALYZE_RE = re.compile(r'^\s*EXPLAIN\s+ANALYZE\b', re.I)
+_EXPLAIN_ANALYZE_RE = re.compile(
+    r'^\s*EXPLAIN\s+(?:ANALYZE\b|\([^)]*\bANALYZE\b)',
+    re.I,
+)
 
 @dataclass(frozen=True)
 class Classification:
@@ -47,13 +59,22 @@ class Classification:
     statements: tuple[SqlClass, ...]
     reason: str
 
+def _matches_admin(text: str) -> str | None:
+    normalized = normalize_sql_for_patterns(text)
+    for pat in _ADMIN_PATTERNS:
+        if pat.search(normalized) or pat.search(text):
+            return pat.pattern
+    if _QUOTED_ADMIN_CALL.search(normalized) or _QUOTED_ADMIN_CALL.search(text):
+        return 'quoted admin function'
+    return None
+
 def classify_sql(sql: str) -> Classification:
     text = (sql or '').strip()
     if not text:
         return Classification('unknown', (), 'empty sql')
-    for pat in _ADMIN_PATTERNS:
-        if pat.search(text):
-            return Classification('admin', ('admin',), f'matched admin pattern {pat.pattern}')
+    hit = _matches_admin(text)
+    if hit:
+        return Classification('admin', ('admin',), f'matched admin pattern {hit}')
     try:
         parsed = sqlparse.parse(text)
     except Exception:
@@ -74,12 +95,10 @@ def classify_sql(sql: str) -> Classification:
     return Classification(winner, tuple(classes), 'highest risk wins')
 
 def _classify_statement(stmt: Statement, flat: str) -> SqlClass:
-    for pat in _ADMIN_PATTERNS:
-        if pat.search(flat):
-            return 'admin'
+    if _matches_admin(flat):
+        return 'admin'
     cleaned = strip_leading_trivia(strip_sql_comments(flat))
     if _EXPLAIN_ANALYZE_RE.match(cleaned):
-        # EXPLAIN ANALYZE executes the statement — not a safe read/plan-only path.
         return 'write'
     if re.search(r'\bSELECT\b.+\bINTO\b', flat, re.I | re.S) and (not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', flat, re.I)):
         return 'write'
@@ -94,9 +113,6 @@ def _classify_statement(stmt: Statement, flat: str) -> SqlClass:
     if upper in _READ_STARTERS:
         if upper == 'WITH':
             return _classify_with(flat)
-        if upper == 'EXPLAIN':
-            # Plan-only EXPLAIN is read; ANALYZE handled above.
-            return 'read'
         return 'read'
     return 'unknown'
 
@@ -123,7 +139,6 @@ def _first_keyword(stmt: Statement, flat: str) -> str | None:
             if val:
                 return val.split()[0]
         if token.value and re.match(r'^[A-Za-z_]', token.value):
-            pass
             break
     cleaned = strip_leading_trivia(strip_sql_comments(flat))
     m = re.match(r'^\s*([A-Za-z_]+)', cleaned)
