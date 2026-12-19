@@ -4,9 +4,11 @@ import re
 from dataclasses import dataclass
 from typing import Any
 from db_mcp.db.adapters import adapter_for
-from db_mcp.safety.guards import ExplainGateConfig, GuardDecision
+from db_mcp.safety.classify import classify_sql
+from db_mcp.safety.guards import ExplainGateConfig, GuardDecision, statement_count
 from db_mcp.models import ResolvedConnection
 from db_mcp.safety.scrub import safe_error_message
+from db_mcp.safety.sql_text import strip_leading_trivia, strip_sql_comments
 
 @dataclass
 class ExplainResult:
@@ -16,8 +18,29 @@ class ExplainResult:
     raw_preview: str | None = None
     error: str | None = None
 
+_EXPLAIN_ANALYZE_RE = re.compile(r'^\s*EXPLAIN\s+ANALYZE\b', re.I)
+
+def _validate_explain_sql(sql: str) -> str | None:
+    text = (sql or '').strip()
+    if not text:
+        return 'sql must be non-empty'
+    if statement_count(text) > 1:
+        return 'Multiple statements are not allowed for EXPLAIN'
+    cleaned = strip_leading_trivia(strip_sql_comments(text))
+    if _EXPLAIN_ANALYZE_RE.match(cleaned):
+        return 'EXPLAIN ANALYZE is not allowed on the plan-only path'
+    classification = classify_sql(text)
+    if classification.sql_class in ('ddl', 'admin', 'write', 'unknown'):
+        # Only allow read-class statements for automatic EXPLAIN wrapping.
+        if classification.sql_class != 'read':
+            return f"EXPLAIN refused for sql_class '{classification.sql_class}'"
+    return None
+
 def run_explain(resolved: ResolvedConnection, sql: str, *, timeout_ms: int) -> ExplainResult:
     engine = resolved.engine
+    err = _validate_explain_sql(sql)
+    if err:
+        return ExplainResult(False, engine, {}, error=err)
     try:
         if engine == 'postgres':
             return _explain_postgres(resolved, sql, timeout_ms=timeout_ms)
@@ -88,6 +111,7 @@ def _postgres_root_plan(data: Any) -> dict[str, Any] | None:
     return None
 
 def _explain_postgres(resolved: ResolvedConnection, sql: str, *, timeout_ms: int) -> ExplainResult:
+    # Plan-only: never ANALYZE. SQL already validated as single-statement.
     plan_sql = f"EXPLAIN (FORMAT JSON) {sql.rstrip().rstrip(';')}"
     result = adapter_for(resolved).execute(resolved, plan_sql, timeout_ms=timeout_ms, max_rows=10, params=None)
     raw = ''
@@ -103,7 +127,12 @@ def _explain_postgres(resolved: ResolvedConnection, sql: str, *, timeout_ms: int
     return ExplainResult(ok=True, engine='postgres', summary=summary, raw_preview=raw[:2000] if raw else None)
 
 def _explain_mysql(resolved: ResolvedConnection, sql: str, *, timeout_ms: int) -> ExplainResult:
-    plan_sql = f"EXPLAIN {sql.rstrip().rstrip(';')}"
+    cleaned = strip_leading_trivia(strip_sql_comments(sql))
+    if re.match(r'^\s*EXPLAIN\b', cleaned, re.I):
+        # Caller already passed EXPLAIN … — do not wrap again; still refuse ANALYZE via validator.
+        plan_sql = sql.rstrip().rstrip(';')
+    else:
+        plan_sql = f"EXPLAIN {sql.rstrip().rstrip(';')}"
     result = adapter_for(resolved).execute(resolved, plan_sql, timeout_ms=timeout_ms, max_rows=100, params=None)
     estimated = 0
     rows_idx = None

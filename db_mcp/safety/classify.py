@@ -5,12 +5,41 @@ from typing import Literal
 import sqlparse
 from sqlparse.sql import Statement
 from sqlparse.tokens import DDL, DML, Keyword
+from db_mcp.safety.sql_text import strip_leading_trivia, strip_sql_comments
+
 SqlClass = Literal['read', 'write', 'ddl', 'admin', 'unknown']
 _CLASS_RANK: dict[SqlClass, int] = {'read': 10, 'write': 20, 'ddl': 30, 'unknown': 40, 'admin': 50}
-_ADMIN_PATTERNS = [re.compile('\\bGRANT\\b', re.I), re.compile('\\bREVOKE\\b', re.I), re.compile('\\bKILL\\b', re.I), re.compile('\\bSET\\s+ROLE\\b', re.I), re.compile('\\bINTO\\s+OUTFILE\\b', re.I), re.compile('\\bINTO\\s+DUMPFILE\\b', re.I), re.compile('\\bLOAD_FILE\\s*\\(', re.I), re.compile('\\bxp_\\w+', re.I), re.compile('\\bCOPY\\b.+\\bPROGRAM\\b', re.I), re.compile('\\bOPENROWSET\\b', re.I), re.compile('\\bOPENDATASOURCE\\b', re.I), re.compile('\\bDBCC\\b', re.I), re.compile('\\bBACKUP\\b', re.I), re.compile('\\bRESTORE\\b', re.I), re.compile('\\bSHUTDOWN\\b', re.I)]
+_ADMIN_PATTERNS = [
+    re.compile(r'\bGRANT\b', re.I),
+    re.compile(r'\bREVOKE\b', re.I),
+    re.compile(r'\bKILL\b', re.I),
+    re.compile(r'\bSET\s+ROLE\b', re.I),
+    re.compile(r'\bINTO\s+OUTFILE\b', re.I),
+    re.compile(r'\bINTO\s+DUMPFILE\b', re.I),
+    re.compile(r'\bLOAD_FILE\s*\(', re.I),
+    re.compile(r'\bxp_\w+', re.I),
+    re.compile(r'\bCOPY\b.+\bPROGRAM\b', re.I),
+    re.compile(r'\bOPENROWSET\b', re.I),
+    re.compile(r'\bOPENDATASOURCE\b', re.I),
+    re.compile(r'\bDBCC\b', re.I),
+    re.compile(r'\bBACKUP\b', re.I),
+    re.compile(r'\bRESTORE\b', re.I),
+    re.compile(r'\bSHUTDOWN\b', re.I),
+    # Privileged / side-effecting helpers that look like SELECT but must not be free reads
+    re.compile(r'\bpg_read_file\s*\(', re.I),
+    re.compile(r'\bpg_read_binary_file\s*\(', re.I),
+    re.compile(r'\blo_import\s*\(', re.I),
+    re.compile(r'\blo_export\s*\(', re.I),
+    re.compile(r'\bpg_ls_dir\s*\(', re.I),
+    re.compile(r'\bdblink\s*\(', re.I),
+    re.compile(r'\bsetval\s*\(', re.I),
+    re.compile(r'\bnextval\s*\(', re.I),
+    re.compile(r'\bcurrval\s*\(', re.I),
+]
 _DDL_STARTERS = {'CREATE', 'ALTER', 'DROP', 'RENAME', 'TRUNCATE', 'COMMENT'}
 _WRITE_STARTERS = {'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'UPSERT', 'CALL', 'EXEC', 'EXECUTE', 'LOAD'}
 _READ_STARTERS = {'SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH', 'VALUES', 'TABLE', 'USE', 'SET', 'BEGIN', 'START', 'COMMIT', 'ROLLBACK'}
+_EXPLAIN_ANALYZE_RE = re.compile(r'^\s*EXPLAIN\s+ANALYZE\b', re.I)
 
 @dataclass(frozen=True)
 class Classification:
@@ -48,7 +77,11 @@ def _classify_statement(stmt: Statement, flat: str) -> SqlClass:
     for pat in _ADMIN_PATTERNS:
         if pat.search(flat):
             return 'admin'
-    if re.search('\\bSELECT\\b.+\\bINTO\\b', flat, re.I | re.S) and (not re.search('\\bINTO\\s+(OUTFILE|DUMPFILE)\\b', flat, re.I)):
+    cleaned = strip_leading_trivia(strip_sql_comments(flat))
+    if _EXPLAIN_ANALYZE_RE.match(cleaned):
+        # EXPLAIN ANALYZE executes the statement — not a safe read/plan-only path.
+        return 'write'
+    if re.search(r'\bSELECT\b.+\bINTO\b', flat, re.I | re.S) and (not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', flat, re.I)):
         return 'write'
     first = _first_keyword(stmt, flat)
     if first is None:
@@ -61,15 +94,18 @@ def _classify_statement(stmt: Statement, flat: str) -> SqlClass:
     if upper in _READ_STARTERS:
         if upper == 'WITH':
             return _classify_with(flat)
+        if upper == 'EXPLAIN':
+            # Plan-only EXPLAIN is read; ANALYZE handled above.
+            return 'read'
         return 'read'
     return 'unknown'
 
 def _classify_with(flat: str) -> SqlClass:
-    if re.search('\\b(INSERT|UPDATE|DELETE|MERGE|REPLACE)\\b', flat, re.I):
+    if re.search(r'\b(INSERT|UPDATE|DELETE|MERGE|REPLACE)\b', flat, re.I):
         return 'write'
-    if re.search('\\b(CREATE|ALTER|DROP|TRUNCATE)\\b', flat, re.I):
+    if re.search(r'\b(CREATE|ALTER|DROP|TRUNCATE)\b', flat, re.I):
         return 'ddl'
-    if re.search('\\bSELECT\\b', flat, re.I):
+    if re.search(r'\bSELECT\b', flat, re.I):
         return 'read'
     return 'unknown'
 
@@ -86,8 +122,9 @@ def _first_keyword(stmt: Statement, flat: str) -> str | None:
             val = token.value.strip()
             if val:
                 return val.split()[0]
-        if token.value and re.match('^[A-Za-z_]', token.value):
+        if token.value and re.match(r'^[A-Za-z_]', token.value):
             pass
             break
-    m = re.match('^\\s*([A-Za-z_]+)', flat)
+    cleaned = strip_leading_trivia(strip_sql_comments(flat))
+    m = re.match(r'^\s*([A-Za-z_]+)', cleaned)
     return m.group(1) if m else None

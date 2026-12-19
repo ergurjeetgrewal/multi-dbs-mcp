@@ -64,11 +64,13 @@ def _resolve_config_path() -> Path:
     settings = load_auth_settings()
     # Checkout layout still ships config/ next to the package parent.
     pkg_parent = Path(__file__).resolve().parents[2]
+    packaged_policy = Path(__file__).resolve().parent / "policy.yaml"
     if settings.infra_source == "db":
         candidates = [
             Path.cwd() / "config" / "policy.yaml",
             root / "config" / "policy.yaml",
             pkg_parent / "config" / "policy.yaml",
+            packaged_policy,
             Path.cwd() / "config" / "infras.yaml",
             root / "config" / "infras.yaml",
         ]
@@ -79,14 +81,15 @@ def _resolve_config_path() -> Path:
             pkg_parent / "config" / "infras.yaml",
             Path.cwd() / "config" / "policy.yaml",
             root / "config" / "policy.yaml",
+            packaged_policy,
             Path.cwd() / "config" / "connections.yaml",
         ]
     for path in candidates:
         if path.is_file():
             return path
     if settings.infra_source == "db":
-        # Policy defaults are fine; infras come from SQLite.
-        return root / "config" / "policy.yaml"
+        # Packaged / code defaults apply when no file exists (secure LimitsConfig defaults).
+        return packaged_policy if packaged_policy.is_file() else root / "config" / "policy.yaml"
     raise ConfigError(
         "No infras/policy config found. Prefer DB_MCP_INFRA_SOURCE=db + Admin UI, "
         "or set DB_MCP_CONFIG."

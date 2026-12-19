@@ -67,8 +67,11 @@ class DictCursor:
 
 class SqliteConnection:
     def __init__(self, path: Path) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        from db_mcp.fs_perms import chmod_owner_only_file, secure_mkdir
+
+        secure_mkdir(path.parent)
         self._conn = sqlite3.connect(str(path), detect_types=sqlite3.PARSE_DECLTYPES)
+        chmod_owner_only_file(path)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON")
 

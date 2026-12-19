@@ -222,13 +222,14 @@ class HumanWriteApproval(BaseModel):
 
 
 def _format_write_approval_message(*, step: str, preview: dict[str, Any]) -> str:
-    """Readable multi-line text for Cursor's elicitation popup."""
+    """Readable multi-line text for Cursor's elicitation popup (full SQL + params)."""
     reasons = preview.get("reasons") or []
     if isinstance(reasons, list) and reasons:
         reason_block = "\n".join(f"  • {r}" for r in reasons)
     else:
         reason_block = "  • (none)"
     sql = str(preview.get("sql_preview") or "(no SQL preview)").strip()
+    params = str(preview.get("params_preview") or "(none)").strip()
     return "\n".join(
         [
             step,
@@ -250,8 +251,11 @@ def _format_write_approval_message(*, step: str, preview: dict[str, Any]) -> str
             "Reasons",
             reason_block,
             "",
-            "SQL to run",
+            "SQL to run (full statement)",
             sql,
+            "",
+            "Bound params",
+            params,
             "",
             "Check Approve only if you intend this write to proceed.",
         ]
@@ -284,13 +288,14 @@ async def _elicit_write_approval(ctx: Context, *, message: str) -> dict[str, Any
     }
 
 
-@mcp.tool(description="Safety-review SQL and return review_id + verdict (no execute).")
+@mcp.tool(description="Safety-review SQL and return review_id + verdict (no execute). Bind params here — execute_approved_sql must reuse the same values.")
 def submit_sql_for_review(
     connection_ref: str,
     sql: str,
     idempotency_key: str | None = None,
     run_explain: bool = False,
     timeout_ms: int | None = None,
+    params: list[Any] | None = None,
 ) -> str:
     return _json(
         get_service().submit_sql_for_review(
@@ -299,6 +304,7 @@ def submit_sql_for_review(
             idempotency_key=idempotency_key,
             run_explain=run_explain,
             timeout_ms=timeout_ms,
+            params=params,
         )
     )
 

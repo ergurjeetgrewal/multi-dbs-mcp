@@ -11,6 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from db_mcp.auth.crypto import generate_creds_key
+from db_mcp.fs_perms import chmod_owner_only_dir, chmod_owner_only_file, secure_mkdir
 from db_mcp.paths import data_home, ensure_data_home
 
 
@@ -65,7 +66,7 @@ def persist_admin_url(
     live MCP/HTTP process should not be replaced by ensure-env defaults).
     """
     root = Path(project_root) if project_root else ensure_data_home()
-    root.mkdir(parents=True, exist_ok=True)
+    secure_mkdir(root)
     path = root / "admin.url"
     if path.is_file() and not overwrite:
         return path
@@ -79,6 +80,7 @@ def persist_admin_url(
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, path)
+        chmod_owner_only_file(path)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -192,6 +194,7 @@ def upsert_env_value(
     if not new_text.endswith("\n"):
         new_text += "\n"
     env_path.write_text(new_text, encoding="utf-8")
+    chmod_owner_only_file(env_path)
     return env_path
 
 
@@ -234,8 +237,8 @@ def ensure_env_file(
     - When allocate_port=True (init), picks a free Admin port if preferred is busy
     """
     root = Path(project_root) if project_root else ensure_data_home()
-    root.mkdir(parents=True, exist_ok=True)
-    (root / "data").mkdir(parents=True, exist_ok=True)
+    secure_mkdir(root)
+    secure_mkdir(root / "data")
     env_path = root / ".env"
     example = root / ".env.example"
     # Also try package checkout example when data home is ~/.db-mcp
@@ -261,6 +264,7 @@ def ensure_env_file(
                 "DB_MCP_PORT=8000\n"
             )
         env_path.write_text(text, encoding="utf-8")
+        chmod_owner_only_file(env_path)
         created = True
 
     text = env_path.read_text(encoding="utf-8")
@@ -354,6 +358,9 @@ def ensure_env_file(
     if not new_text.endswith("\n"):
         new_text += "\n"
     env_path.write_text(new_text, encoding="utf-8")
+    chmod_owner_only_file(env_path)
+    chmod_owner_only_dir(root)
+    chmod_owner_only_dir(root / "data")
 
     url_path = persist_admin_url(
         host_value,

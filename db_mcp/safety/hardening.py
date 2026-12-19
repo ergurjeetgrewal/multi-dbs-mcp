@@ -5,6 +5,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from db_mcp.safety.sql_text import strip_leading_trivia, strip_sql_comments
+
 @dataclass(frozen=True)
 class AllowlistConfig:
     enabled: bool = True
@@ -67,13 +69,22 @@ def parse_hardening(raw: dict[str, Any] | None) -> HardeningConfig:
     patterns = tuple((str(x) for x in rd.get('value_patterns') or []))
     backend = str(au.get('backend') or 'postgres')
     return HardeningConfig(allowlists=AllowlistConfig(enabled=bool(al.get('enabled', True)), deny_unknown_procedures=bool(al.get('deny_unknown_procedures', True)), procedures=procs), redaction=RedactionConfig(enabled=bool(rd.get('enabled', True)), mask=str(rd.get('mask', '***')), column_names=col_tuple, value_patterns=patterns), audit=AuditConfig(enabled=bool(au.get('enabled', True)), backend=backend), circuit_breaker=CircuitBreakerConfig(enabled=bool(cb.get('enabled', True)), error_threshold=int(cb.get('error_threshold', 10)), window_seconds=int(cb.get('window_seconds', 60)), cooldown_seconds=int(cb.get('cooldown_seconds', 30))))
-_PROC_RE = re.compile('^\\s*(?:CALL|EXEC(?:UTE)?)\\s+(?:(?:\\[[^\\]]+\\]|[A-Za-z0-9_]+)\\.)*(?:\\[([^\\]]+)\\]|([A-Za-z0-9_]+))', re.I)
+
+# Bare, bracketed, double-quoted, and backtick identifiers (optional schema prefix).
+_PROC_RE = re.compile(
+    r'^\s*(?:CALL|EXEC(?:UTE)?)\s+'
+    r'(?:(?:\[[^\]]+\]|"[^"]+"|`[^`]+`|[A-Za-z0-9_]+)\.)*'
+    r'(?:\[([^\]]+)\]|"([^"]+)"|`([^`]+)`|([A-Za-z0-9_]+))',
+    re.I,
+)
 
 def extract_procedure_name(sql: str) -> str | None:
-    m = _PROC_RE.match(sql or '')
+    text = strip_leading_trivia(strip_sql_comments(sql or ''))
+    m = _PROC_RE.match(text)
     if not m:
         return None
-    return (m.group(1) or m.group(2) or '').lower() or None
+    name = next((g for g in m.groups() if g), '') or ''
+    return name.lower() or None
 
 @dataclass(frozen=True)
 class AllowlistDecision:
@@ -95,11 +106,54 @@ def evaluate_procedure_allowlist(sql: str, *, cfg: AllowlistConfig) -> Allowlist
         return AllowlistDecision(True, 'OK', 'procedure allowlisted', proc)
     return AllowlistDecision(False, 'ALLOWLIST_DENIED', f"Procedure '{proc}' is not on the allowlist (deny unknown CALL/EXEC)", proc)
 
-def redact_result(columns: list[str], rows: list[list[Any]], *, cfg: RedactionConfig) -> tuple[list[str], list[list[Any]], bool]:
+# Require explicit AS so keyword pairs like "FROM users" are not treated as aliases.
+_AS_ALIAS_RE = re.compile(
+    r'(?:(?P<qual>[\w]+)\.)?(?P<col>[\w]+)\s+AS\s+(?P<alias>[\w]+)',
+    re.I,
+)
+
+def _normalize_ident(name: str) -> str:
+    text = (name or '').strip()
+    if len(text) >= 2 and text[0] == '[' and text[-1] == ']':
+        return text[1:-1].lower()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in '"`':
+        return text[1:-1].lower()
+    return text.lower()
+
+def sensitive_alias_indexes(sql: str, columns: list[str], *, sensitive_names: set[str]) -> list[int]:
+    """
+    Find result columns that alias a sensitive source column, e.g. password AS public_value.
+    Heuristic only — computed expressions may still leak.
+    """
+    cleaned = strip_sql_comments(sql or '')
+    idxs: list[int] = []
+    for i, out_name in enumerate(columns):
+        out_l = str(out_name).lower()
+        if out_l in sensitive_names:
+            idxs.append(i)
+            continue
+        for m in _AS_ALIAS_RE.finditer(cleaned):
+            alias = _normalize_ident(m.group('alias'))
+            col = _normalize_ident(m.group('col'))
+            if alias == out_l and col in sensitive_names:
+                idxs.append(i)
+                break
+    return idxs
+
+def redact_result(
+    columns: list[str],
+    rows: list[list[Any]],
+    *,
+    cfg: RedactionConfig,
+    sql: str | None = None,
+) -> tuple[list[str], list[list[Any]], bool]:
     if not cfg.enabled:
         return (columns, rows, False)
     forbidden = {c.lower() for c in cfg.column_names}
-    idxs = [i for i, name in enumerate(columns) if str(name).lower() in forbidden]
+    idxs = set(i for i, name in enumerate(columns) if str(name).lower() in forbidden)
+    if sql:
+        idxs.update(sensitive_alias_indexes(sql, columns, sensitive_names=forbidden))
+    idxs_list = sorted(idxs)
     compiled = []
     for pat in cfg.value_patterns:
         try:
@@ -110,7 +164,7 @@ def redact_result(columns: list[str], rows: list[list[Any]], *, cfg: RedactionCo
     out_rows: list[list[Any]] = []
     for row in rows:
         new_row = list(row)
-        for i in idxs:
+        for i in idxs_list:
             if i < len(new_row) and new_row[i] is not None:
                 new_row[i] = cfg.mask
                 changed = True
