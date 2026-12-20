@@ -7,7 +7,7 @@ from threading import Lock
 from typing import Any, Literal
 import sqlparse
 from sqlparse.sql import Statement
-from db_mcp.safety.classify import SqlClass
+from db_mcp.safety.classify import SqlClass, sql_readings, statement_segments
 ExplainMode = Literal['off', 'when_no_limit', 'always']
 
 @dataclass(frozen=True)
@@ -68,7 +68,11 @@ def has_select_star(sql: str) -> bool:
 def has_from_clause(sql: str) -> bool:
     return bool(_FROM_RE.search(sql or ''))
 
-def statement_count(sql: str) -> int:
+def statement_count(sql: str, engine: str | None=None) -> int:
+    # sqlparse keeps BEGIN ... END blocks together, so count semicolons as well.
+    return max(max(_count_statements(text), statement_segments(text)) for text in sql_readings(sql, engine))
+
+def _count_statements(sql: str) -> int:
     try:
         parsed = sqlparse.parse(sql or '')
     except Exception:
@@ -82,9 +86,10 @@ def statement_count(sql: str) -> int:
             n += 1
     return n
 
-def evaluate_shape_guards(sql: str, *, sql_class: SqlClass, limits: LimitsConfig) -> GuardDecision:
-    if limits.single_statement_only and statement_count(sql) > 1:
-        return GuardDecision(False, 'LIMITS_DENIED', 'Multiple statements are not allowed (limits.single_statement_only)', {'statement_count': statement_count(sql)})
+def evaluate_shape_guards(sql: str, *, sql_class: SqlClass, limits: LimitsConfig, engine: str | None=None) -> GuardDecision:
+    count = statement_count(sql, engine)
+    if limits.single_statement_only and count > 1:
+        return GuardDecision(False, 'LIMITS_DENIED', 'Multiple statements are not allowed (limits.single_statement_only)', {'statement_count': count})
     if sql_class != 'read':
         return GuardDecision(True, 'OK', 'shape ok (non-read)')
     if limits.forbid_select_star and has_select_star(sql):
