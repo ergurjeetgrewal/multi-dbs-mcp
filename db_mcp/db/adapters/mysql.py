@@ -3,6 +3,7 @@ from typing import Any
 import pymysql
 from pymysql.cursors import Cursor
 from db_mcp.db.adapters.base import AdapterResult, DatabaseAdapter
+from db_mcp.db.adapters.tls import mysql_ssl_kwargs
 from db_mcp.models import ResolvedConnection
 from db_mcp.db.serialize import rows_to_jsonable
 
@@ -12,7 +13,23 @@ class MySQLAdapter(DatabaseAdapter):
         query_timeout_s = max(1, timeout_ms // 1000)
         # Login should fail fast; read/write timeouts cover long-running statements.
         connect_timeout_s = min(60, query_timeout_s)
-        return pymysql.connect(host=resolved.host, port=resolved.port, user=resolved.user or '', password=resolved.password or '', database=resolved.database, connect_timeout=connect_timeout_s, read_timeout=query_timeout_s, write_timeout=query_timeout_s, charset='utf8mb4', autocommit=False, cursorclass=Cursor)
+        kwargs: dict[str, Any] = dict(
+            host=resolved.host,
+            port=resolved.port,
+            user=resolved.user or '',
+            password=resolved.password or '',
+            database=resolved.database,
+            connect_timeout=connect_timeout_s,
+            read_timeout=query_timeout_s,
+            write_timeout=query_timeout_s,
+            charset='utf8mb4',
+            autocommit=False,
+            cursorclass=Cursor,
+        )
+        ssl = mysql_ssl_kwargs(resolved.host)
+        if ssl is not None:
+            kwargs['ssl'] = ssl
+        return pymysql.connect(**kwargs)
 
     def ping(self, resolved: ResolvedConnection, *, timeout_ms: int) -> None:
         conn = self._connect(resolved, timeout_ms=timeout_ms)

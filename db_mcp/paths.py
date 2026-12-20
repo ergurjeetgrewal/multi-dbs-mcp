@@ -51,9 +51,11 @@ def data_home() -> Path:
 
 
 def ensure_data_home() -> Path:
+    from db_mcp.fs_perms import secure_mkdir
+
     home = data_home()
-    home.mkdir(parents=True, exist_ok=True)
-    (home / "data").mkdir(parents=True, exist_ok=True)
+    secure_mkdir(home)
+    secure_mkdir(home / "data")
     return home
 
 

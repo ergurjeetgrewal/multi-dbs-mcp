@@ -3,6 +3,7 @@ from typing import Any
 import psycopg
 from psycopg.rows import tuple_row
 from db_mcp.db.adapters.base import AdapterResult, DatabaseAdapter
+from db_mcp.db.adapters.tls import postgres_sslmode
 from db_mcp.models import ResolvedConnection
 from db_mcp.db.serialize import rows_to_jsonable
 
@@ -11,7 +12,17 @@ class PostgresAdapter(DatabaseAdapter):
     def _connect(self, resolved: ResolvedConnection, *, timeout_ms: int) -> psycopg.Connection:
         # Login should fail fast; statement_timeout (set in execute) can be much longer.
         connect_timeout = min(60, max(1, timeout_ms // 1000))
-        return psycopg.connect(host=resolved.host, port=resolved.port, dbname=resolved.database, user=resolved.user or '', password=resolved.password or '', connect_timeout=connect_timeout, row_factory=tuple_row)
+        sslmode = postgres_sslmode(resolved.host)
+        return psycopg.connect(
+            host=resolved.host,
+            port=resolved.port,
+            dbname=resolved.database,
+            user=resolved.user or '',
+            password=resolved.password or '',
+            connect_timeout=connect_timeout,
+            row_factory=tuple_row,
+            sslmode=sslmode,
+        )
 
     def ping(self, resolved: ResolvedConnection, *, timeout_ms: int) -> None:
         with self._connect(resolved, timeout_ms=timeout_ms) as conn:
@@ -22,6 +33,7 @@ class PostgresAdapter(DatabaseAdapter):
     def execute(self, resolved: ResolvedConnection, sql: str, *, timeout_ms: int, max_rows: int, params: list[Any] | tuple[Any, ...] | None=None) -> AdapterResult:
         with self._connect(resolved, timeout_ms=timeout_ms) as conn:
             with conn.cursor() as cur:
+                # statement_timeout starts a transaction; apply read-only to that txn next.
                 cur.execute(f'SET statement_timeout TO {int(timeout_ms)}')
                 if resolved.role == 'read':
                     try:
@@ -31,7 +43,7 @@ class PostgresAdapter(DatabaseAdapter):
                         cur.execute('SET TRANSACTION READ ONLY')
                     except Exception as exc:
                         raise RuntimeError(
-                            'Failed to enable PostgreSQL default_transaction_read_only for role=read; '
+                            'Failed to enable PostgreSQL SET TRANSACTION READ ONLY for role=read; '
                             'refusing to run SQL without the guard'
                         ) from exc
                 # For role=read, send the SQL as one prepared statement (extended protocol), so

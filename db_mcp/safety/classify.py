@@ -5,12 +5,58 @@ from typing import Literal
 import sqlparse
 from sqlparse.sql import Statement
 from sqlparse.tokens import DDL, DML, Keyword
+from db_mcp.safety.sql_text import (
+    blank_sql_string_literals,
+    normalize_sql_for_patterns,
+    strip_leading_trivia,
+    strip_sql_comments,
+)
+
 SqlClass = Literal['read', 'write', 'ddl', 'admin', 'unknown']
 _CLASS_RANK: dict[SqlClass, int] = {'read': 10, 'write': 20, 'ddl': 30, 'unknown': 40, 'admin': 50}
-_ADMIN_PATTERNS = [re.compile('\\bGRANT\\b', re.I), re.compile('\\bREVOKE\\b', re.I), re.compile('\\bKILL\\b', re.I), re.compile('\\bSET\\s+ROLE\\b', re.I), re.compile('\\bINTO\\s+OUTFILE\\b', re.I), re.compile('\\bINTO\\s+DUMPFILE\\b', re.I), re.compile('\\bLOAD_FILE\\s*\\(', re.I), re.compile('\\bxp_\\w+', re.I), re.compile('\\bCOPY\\b.+\\bPROGRAM\\b', re.I), re.compile('\\bOPENROWSET\\b', re.I), re.compile('\\bOPENDATASOURCE\\b', re.I), re.compile('\\bDBCC\\b', re.I), re.compile('\\bBACKUP\\b', re.I), re.compile('\\bRESTORE\\b', re.I), re.compile('\\bSHUTDOWN\\b', re.I)]
+_ADMIN_FUNCS = (
+    'grant', 'revoke', 'kill', 'load_file', 'openrowset', 'opendatasource', 'dbcc',
+    'backup', 'restore', 'shutdown', 'pg_read_file', 'pg_read_binary_file', 'lo_import',
+    'lo_export', 'pg_ls_dir', 'dblink', 'setval', 'nextval', 'currval',
+)
+_ADMIN_PATTERNS = [
+    re.compile(r'\bGRANT\b', re.I),
+    re.compile(r'\bREVOKE\b', re.I),
+    re.compile(r'\bKILL\b', re.I),
+    re.compile(r'\bSET\s+ROLE\b', re.I),
+    re.compile(r'\bINTO\s+OUTFILE\b', re.I),
+    re.compile(r'\bINTO\s+DUMPFILE\b', re.I),
+    re.compile(r'\bLOAD_FILE\s*\(', re.I),
+    re.compile(r'\bxp_\w+', re.I),
+    re.compile(r'\bCOPY\b.+\bPROGRAM\b', re.I),
+    re.compile(r'\bOPENROWSET\b', re.I),
+    re.compile(r'\bOPENDATASOURCE\b', re.I),
+    re.compile(r'\bDBCC\b', re.I),
+    re.compile(r'\bBACKUP\b', re.I),
+    re.compile(r'\bRESTORE\b', re.I),
+    re.compile(r'\bSHUTDOWN\b', re.I),
+    re.compile(r'\bpg_read_file\s*\(', re.I),
+    re.compile(r'\bpg_read_binary_file\s*\(', re.I),
+    re.compile(r'\blo_import\s*\(', re.I),
+    re.compile(r'\blo_export\s*\(', re.I),
+    re.compile(r'\bpg_ls_dir\s*\(', re.I),
+    re.compile(r'\bdblink\s*\(', re.I),
+    re.compile(r'\bsetval\s*\(', re.I),
+    re.compile(r'\bnextval\s*\(', re.I),
+    re.compile(r'\bcurrval\s*\(', re.I),
+]
+# Quoted / delimited spellings: "setval"( or `setval`( or [setval](
+_QUOTED_ADMIN_CALL = re.compile(
+    r'''(?:"|`|\[)(?P<name>''' + '|'.join(_ADMIN_FUNCS) + r''')(?:"|`|\])\s*\(''',
+    re.I,
+)
 _DDL_STARTERS = {'CREATE', 'ALTER', 'DROP', 'RENAME', 'TRUNCATE', 'COMMENT'}
 _WRITE_STARTERS = {'INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'MERGE', 'UPSERT', 'CALL', 'EXEC', 'EXECUTE', 'LOAD'}
 _READ_STARTERS = {'SELECT', 'SHOW', 'DESCRIBE', 'DESC', 'EXPLAIN', 'WITH', 'VALUES', 'TABLE', 'USE', 'SET', 'BEGIN', 'START', 'COMMIT', 'ROLLBACK'}
+EXPLAIN_ANALYZE_RE = re.compile(
+    r'^\s*EXPLAIN\s+(?:ANALYZE\b|\([^)]*\bANALYZE\b)',
+    re.I,
+)
 
 @dataclass(frozen=True)
 class Classification:
@@ -31,10 +77,9 @@ def classify_sql(sql: str, engine: str | None=None) -> Classification:
     reading is classified on its own, with block keywords (``BEGIN``, ``BEGIN TRY``,
     ``END`` and the like) taken off its start (see ``_classify_reading``).
     """
-    for pat in _ADMIN_PATTERNS:
-        # Checked on the raw text too: dynamic SQL can hide these inside a string.
-        if pat.search(sql or ''):
-            return Classification('admin', ('admin',), f'matched admin pattern {pat.pattern}')
+    hit = _matches_admin(sql or '')
+    if hit:
+        return Classification('admin', ('admin',), f'matched admin pattern {hit}')
     dialect = _DIALECTS.get((engine or '').lower())
     if dialect in (None, 'mysql') and _has_mysql_conditional_comment(sql or ''):
         # /*! ... */ comments run as code on MySQL and MariaDB, and /*!NNNNN ... */ and
@@ -310,13 +355,33 @@ def _skip_quoted(sql: str, i: int, quote: str, escapes: bool) -> int:
             j += 1
     return n
 
+def _matches_admin(text: str) -> str | None:
+    """
+    Detect admin helpers.
+
+    Bare patterns also scan raw text (dynamic SQL can hide them inside a string).
+    Quoted-identifier forms (\"setval\"() etc.) scan string-literal-blanked text so a
+    value like '\"setval\"(' does not false-match.
+    """
+    raw = text or ''
+    for pat in _ADMIN_PATTERNS:
+        if pat.search(raw):
+            return pat.pattern
+    scan = blank_sql_string_literals(normalize_sql_for_patterns(raw))
+    for pat in _ADMIN_PATTERNS:
+        if pat.search(scan):
+            return pat.pattern
+    if _QUOTED_ADMIN_CALL.search(scan):
+        return 'quoted admin function'
+    return None
+
 def _classify_text(sql: str) -> Classification:
     text = (sql or '').strip()
     if not text:
         return Classification('unknown', (), 'empty sql')
-    for pat in _ADMIN_PATTERNS:
-        if pat.search(text):
-            return Classification('admin', ('admin',), f'matched admin pattern {pat.pattern}')
+    hit = _matches_admin(text)
+    if hit:
+        return Classification('admin', ('admin',), f'matched admin pattern {hit}')
     try:
         parsed = sqlparse.parse(text)
     except Exception:
@@ -337,10 +402,12 @@ def _classify_text(sql: str) -> Classification:
     return Classification(winner, tuple(classes), 'highest risk wins')
 
 def _classify_statement(stmt: Statement, flat: str) -> SqlClass:
-    for pat in _ADMIN_PATTERNS:
-        if pat.search(flat):
-            return 'admin'
-    if re.search('\\bSELECT\\b.+\\bINTO\\b', flat, re.I | re.S) and (not re.search('\\bINTO\\s+(OUTFILE|DUMPFILE)\\b', flat, re.I)):
+    if _matches_admin(flat):
+        return 'admin'
+    cleaned = strip_leading_trivia(strip_sql_comments(flat))
+    if EXPLAIN_ANALYZE_RE.match(cleaned):
+        return 'write'
+    if re.search(r'\bSELECT\b.+\bINTO\b', flat, re.I | re.S) and (not re.search(r'\bINTO\s+(OUTFILE|DUMPFILE)\b', flat, re.I)):
         return 'write'
     first = _first_keyword(stmt, flat)
     if first is None:

@@ -2,6 +2,7 @@ from __future__ import annotations
 from typing import Any
 import pyodbc
 from db_mcp.db.adapters.base import AdapterResult, DatabaseAdapter
+from db_mcp.db.adapters.tls import sqlserver_trust_server_certificate
 from db_mcp.models import ResolvedConnection
 from db_mcp.db.serialize import rows_to_jsonable
 
@@ -21,10 +22,11 @@ class SQLServerAdapter(DatabaseAdapter):
         query_timeout_s = max(1, timeout_ms // 1000)
         # Login should fail fast; statement timeout can be much longer (e.g. 30m).
         login_timeout_s = min(60, query_timeout_s)
+        trust = 'yes' if sqlserver_trust_server_certificate(resolved.host) else 'no'
         if resolved.auth == 'windows':
-            cs = f'DRIVER={{{drv}}};SERVER={resolved.host};DATABASE={resolved.database};Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate=yes;Connection Timeout={login_timeout_s};'
+            cs = f'DRIVER={{{drv}}};SERVER={resolved.host};DATABASE={resolved.database};Trusted_Connection=yes;Encrypt=yes;TrustServerCertificate={trust};Connection Timeout={login_timeout_s};'
         else:
-            cs = f'DRIVER={{{drv}}};SERVER={resolved.host};DATABASE={resolved.database};UID={resolved.user};PWD={resolved.password};Encrypt=yes;TrustServerCertificate=yes;Connection Timeout={login_timeout_s};'
+            cs = f'DRIVER={{{drv}}};SERVER={resolved.host};DATABASE={resolved.database};UID={resolved.user};PWD={resolved.password};Encrypt=yes;TrustServerCertificate={trust};Connection Timeout={login_timeout_s};'
         conn = pyodbc.connect(cs, timeout=login_timeout_s)
         conn.timeout = query_timeout_s
         return conn
@@ -53,11 +55,13 @@ class SQLServerAdapter(DatabaseAdapter):
                 conn.commit()
                 return AdapterResult(columns=[], rows=[], row_count=0, truncated=False, rows_affected=affected)
             columns = [col[0] for col in cur.description]
-            raw_rows = []
-            for i, row in enumerate(cur.fetchall()):
-                if i >= max_rows + 1:
+            # Bound fetch — do not call fetchall() (unbounded memory).
+            raw_rows: list[tuple[Any, ...]] = []
+            while len(raw_rows) < max_rows + 1:
+                batch = cur.fetchmany(min(256, max_rows + 1 - len(raw_rows)))
+                if not batch:
                     break
-                raw_rows.append(tuple(row))
+                raw_rows.extend(tuple(row) for row in batch)
             truncated = len(raw_rows) > max_rows
             if truncated:
                 raw_rows = raw_rows[:max_rows]

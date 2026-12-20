@@ -54,4 +54,4 @@ where = ["."]
 include = ["db_mcp*"]
 
 [tool.setuptools.package-data]
-db_mcp = ["py.typed", "examples/*.yaml"]
+db_mcp = ["py.typed", "examples/*.yaml", "config/policy.yaml"]
