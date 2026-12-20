@@ -1,6 +1,6 @@
 {
   "name": "multi-dbs-mcp",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "mcpName": "io.github.ergurjeetgrewal/multi-dbs-mcp",
   "description": "Multi-database MCP server (npx wrapper → uvx multi-dbs-mcp)",
   "bin": {
