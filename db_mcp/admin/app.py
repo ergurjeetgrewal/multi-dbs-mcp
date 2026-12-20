@@ -13,6 +13,12 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 from db_mcp.admin.infra_store import InfraStore
+from db_mcp.admin.security import (
+    csrf_token_for_request,
+    ensure_csrf_cookie,
+    forbidden_html,
+    validate_mutating_request,
+)
 from db_mcp.admin.ui import ADMIN_PREFIX, shell
 from db_mcp.auth.db import AuthDatabase
 from db_mcp.auth.settings import load_auth_settings, load_dotenv_auth
@@ -29,8 +35,24 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
     store = InfraStore(auth_db, settings)
     p = prefix.rstrip("/")
 
-    def _page(request: Request, title: str, body: str, active: str) -> HTMLResponse:
-        return HTMLResponse(shell(title, body, email="user", active=active, prefix=p))
+    def _page(
+        request: Request,
+        title: str,
+        body: str,
+        active: str,
+        *,
+        csrf: str | None = None,
+    ) -> HTMLResponse:
+        token = csrf if csrf is not None else csrf_token_for_request(request)
+        resp = HTMLResponse(shell(title, body, email="user", active=active, prefix=p))
+        ensure_csrf_cookie(resp, token)
+        return resp
+
+    async def _reject_if_unsafe(request: Request, form: Any) -> HTMLResponse | None:
+        err = validate_mutating_request(request, str(form.get("csrf") or ""))
+        if err:
+            return forbidden_html(err)
+        return None
 
     def _opts(choices: list[str], current: Any) -> str:
         cur = str(current or choices[0])
@@ -210,16 +232,20 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
         }
 
     async def new_get(request: Request) -> Response:
+        token = csrf_token_for_request(request)
         body = _infra_form(
             action=f"{p}/infras/new",
             values={"is_enabled": True},
             is_new=True,
-            csrf="",
+            csrf=token,
         )
-        return _page(request, "New infra", body, "infras")
+        return _page(request, "New infra", body, "infras", csrf=token)
 
     async def new_post(request: Request) -> Response:
         form = await request.form()
+        rejected = await _reject_if_unsafe(request, form)
+        if rejected is not None:
+            return rejected
         try:
             data = await _parse_infra_form(form)
             pwd = data.pop("password") or None
@@ -241,17 +267,20 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
             )
             return RedirectResponse(f"{p}/infras", status_code=302)
         except Exception as exc:
+            token = csrf_token_for_request(request)
             body = _infra_form(
                 action=f"{p}/infras/new",
                 values={k: form.get(k) for k in form},
                 is_new=True,
                 error=str(exc),
-                csrf="",
+                csrf=token,
             )
-            return HTMLResponse(
+            resp = HTMLResponse(
                 shell("New infra", body, email="user", active="infras"),
                 status_code=400,
             )
+            ensure_csrf_cookie(resp, token)
+            return resp
 
     async def edit_get(request: Request) -> Response:
         infra_id = request.path_params["infra_id"]
@@ -276,24 +305,28 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
             "catalog_json": row.catalog_json,
             "is_enabled": row.is_enabled,
         }
+        csrf = csrf_token_for_request(request)
         body = _infra_form(
             action=f"{p}/infras/{infra_id}",
             values=values,
             password_set=row.password_set,
             is_new=False,
-            csrf="",
+            csrf=csrf,
         )
         toggle_label = "Disable" if row.is_enabled else "Enable"
         body += f"""
         <form method="post" action="{p}/infras/{escape(infra_id)}/disable">
-          <input type="hidden" name="csrf" value="{""}"/>
+          <input type="hidden" name="csrf" value="{escape(csrf)}"/>
           <button class="btn danger" type="submit">{toggle_label}</button>
         </form>"""
-        return _page(request, "Edit infra", body, "infras")
+        return _page(request, "Edit infra", body, "infras", csrf=csrf)
 
     async def edit_post(request: Request) -> Response:
         infra_id = request.path_params["infra_id"]
         form = await request.form()
+        rejected = await _reject_if_unsafe(request, form)
+        if rejected is not None:
+            return rejected
         try:
             data = await _parse_infra_form(form)
             data["infra_id"] = infra_id
@@ -318,20 +351,26 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
         except Exception as exc:
             row = store.get_by_infra_id(infra_id)
             values = {k: form.get(k) for k in form}
+            token = csrf_token_for_request(request)
             body = _infra_form(
                 action=f"{p}/infras/{infra_id}",
                 values=values,
                 password_set=bool(row and row.password_set),
                 error=str(exc),
-                csrf="",
+                csrf=token,
             )
-            return HTMLResponse(
+            resp = HTMLResponse(
                 shell("Edit infra", body, email="user", active="infras"),
                 status_code=400,
             )
+            ensure_csrf_cookie(resp, token)
+            return resp
 
     async def toggle_enable(request: Request) -> Response:
         form = await request.form()
+        rejected = await _reject_if_unsafe(request, form)
+        if rejected is not None:
+            return rejected
         infra_id = request.path_params["infra_id"]
         row = store.get_by_infra_id(infra_id)
         if row is None:

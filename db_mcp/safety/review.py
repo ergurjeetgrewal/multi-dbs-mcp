@@ -1,5 +1,7 @@
 from __future__ import annotations
+import copy
 import hashlib
+import json
 import re
 import secrets
 import threading
@@ -45,8 +47,8 @@ _UPDATE_DELETE = re.compile('^\\s*(UPDATE|DELETE)\\b', re.I)
 _HAS_WHERE = re.compile('\\bWHERE\\b', re.I)
 _COMMENT_INJECTION = re.compile('/\\*!|/(\\*|/)|\\bOR\\s+1\\s*=\\s*1\\b|\\bUNION\\s+SELECT\\b', re.I)
 
-def review_sql(sql: str, *, environment: str, review_cfg: ReviewConfig) -> ReviewDecision:
-    classification = classify_sql(sql)
+def review_sql(sql: str, *, environment: str, review_cfg: ReviewConfig, engine: str | None=None) -> ReviewDecision:
+    classification = classify_sql(sql, engine)
     reasons: list[str] = []
     text = sql or ''
     if classification.sql_class in ('ddl', 'admin', 'unknown'):
@@ -76,11 +78,28 @@ def sql_fingerprint(sql: str) -> str:
     normalized = ' '.join((sql or '').split()).lower()
     return hashlib.sha256(normalized.encode('utf-8')).hexdigest()[:16]
 
-def sql_preview(sql: str, *, max_len: int=400) -> str:
-    flat = ' '.join((sql or '').split())
-    if len(flat) <= max_len:
-        return flat
-    return flat[:max_len - 3] + '...'
+def params_fingerprint(params: list[Any] | None) -> str:
+    payload = json.dumps(params if params is not None else [], default=str, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(payload.encode('utf-8')).hexdigest()[:16]
+
+def sql_preview(sql: str, *, max_len: int | None = None) -> str:
+    """
+    Full SQL for human approval — preserve newlines so line comments stay comments.
+
+    Optional max_len only for non-approval UI snippets (still preserves newlines).
+    """
+    text = sql or ''
+    if max_len is None or len(text) <= max_len:
+        return text
+    return text[: max_len - 3] + '...'
+
+def params_preview(params: list[Any] | None) -> str:
+    if not params:
+        return '(none)'
+    try:
+        return json.dumps(params, default=str)
+    except Exception:
+        return repr(params)
 
 @dataclass
 class ReviewRecord:
@@ -105,12 +124,51 @@ class ReviewRecord:
     expires_at: float = 0.0
     idempotency_key: str | None = None
     explain_summary: dict[str, Any] | None = None
+    params: list[Any] | None = None
+    params_fp: str = ''
 
     def public_dict(self) -> dict[str, Any]:
-        return {'review_id': self.review_id, 'connection_ref': self.connection_ref, 'verdict': self.verdict, 'reasons': list(self.reasons), 'sql_class': self.sql_class, 'fingerprint': self.fingerprint, 'sql_preview': sql_preview(self.sql), 'approval_required': self.approval_required, 'approved': self.approval_token is not None or (self.verdict == 'allow' and (not self.approval_required)), 'consumed': self.consumed, 'environment': self.environment, 'infra_id': self.infra_id, 'role': self.role, 'engine': self.engine, 'host': self.host, 'database': self.database, 'expires_at': self.expires_at, 'explain_summary': self.explain_summary}
+        return {
+            'review_id': self.review_id,
+            'connection_ref': self.connection_ref,
+            'verdict': self.verdict,
+            'reasons': list(self.reasons),
+            'sql_class': self.sql_class,
+            'fingerprint': self.fingerprint,
+            'sql_preview': sql_preview(self.sql),
+            'params_preview': params_preview(self.params),
+            'params': copy.deepcopy(self.params) if self.params is not None else None,
+            'approval_required': self.approval_required,
+            'approved': self.approval_token is not None or (self.verdict == 'allow' and (not self.approval_required)),
+            'consumed': self.consumed,
+            'environment': self.environment,
+            'infra_id': self.infra_id,
+            'role': self.role,
+            'engine': self.engine,
+            'host': self.host,
+            'database': self.database,
+            'expires_at': self.expires_at,
+            'explain_summary': self.explain_summary,
+        }
 
     def approval_message(self) -> str:
-        lines = ['SQL review / approval request', f'  review_id:     {self.review_id}', f'  verdict:       {self.verdict}', f'  environment:   {self.environment}', f'  infra_id:      {self.infra_id}', f'  role:          {self.role}', f'  engine:        {self.engine}', f'  host:          {self.host}', f'  database:      {self.database}', f'  connection_ref:{self.connection_ref}', f'  sql_class:     {self.sql_class}', f'  fingerprint:   {self.fingerprint}', f'  sql_preview:   {sql_preview(self.sql)}', '  reasons:']
+        lines = [
+            'SQL review / approval request',
+            f'  review_id:     {self.review_id}',
+            f'  verdict:       {self.verdict}',
+            f'  environment:   {self.environment}',
+            f'  infra_id:      {self.infra_id}',
+            f'  role:          {self.role}',
+            f'  engine:        {self.engine}',
+            f'  host:          {self.host}',
+            f'  database:      {self.database}',
+            f'  connection_ref:{self.connection_ref}',
+            f'  sql_class:     {self.sql_class}',
+            f'  fingerprint:   {self.fingerprint}',
+            f'  sql_preview:   {sql_preview(self.sql)}',
+            f'  params:        {params_preview(self.params)}',
+            '  reasons:',
+        ]
         for r in self.reasons:
             lines.append(f'    - {r}')
         if self.explain_summary:
@@ -174,6 +232,23 @@ class ReviewStore:
             if rec is not None:
                 rec.consumed = True
 
+    def claim_for_execution(self, review_id: str, *, approval_token: str | None) -> ReviewRecord:
+        """Atomically validate and mark consumed before SQL runs (one-shot)."""
+        with self._lock:
+            self._purge_locked()
+            rec = self._items.get(review_id)
+            if rec is None:
+                raise ReviewError(f"Unknown or expired review_id '{review_id}'. Submit SQL for review again.")
+            if rec.verdict == 'deny':
+                raise ReviewError('Review verdict is deny; cannot execute')
+            if rec.consumed:
+                raise ReviewError('This review_id was already claimed for execution once')
+            if rec.approval_required:
+                if not approval_token or approval_token != rec.approval_token:
+                    raise ReviewError('Valid approval_token required. Call approve_review first.')
+            rec.consumed = True
+            return rec
+
     def _purge_locked(self) -> None:
         now = time.time()
         dead = [k for k, v in self._items.items() if v.expires_at <= now]
@@ -185,10 +260,42 @@ class ReviewStore:
 def new_review_id() -> str:
     return 'r_' + secrets.token_urlsafe(12)
 
-def build_review_record(*, connection_ref: str, resolved: ResolvedConnection, sql: str, decision: ReviewDecision, review_cfg: ReviewConfig, idempotency_key: str | None=None, explain_summary: dict[str, Any] | None=None) -> ReviewRecord:
+def build_review_record(
+    *,
+    connection_ref: str,
+    resolved: ResolvedConnection,
+    sql: str,
+    decision: ReviewDecision,
+    review_cfg: ReviewConfig,
+    idempotency_key: str | None = None,
+    explain_summary: dict[str, Any] | None = None,
+    params: list[Any] | None = None,
+) -> ReviewRecord:
     env = (resolved.environment or '').lower()
     approval_required = decision.verdict == 'needs_approval' or (decision.verdict == 'allow' and decision.sql_class == 'write' and (env in review_cfg.require_approval_for_environments))
     if decision.verdict == 'allow' and (not env in review_cfg.require_approval_for_environments):
         approval_required = False
     now = time.time()
-    return ReviewRecord(review_id=new_review_id(), connection_ref=connection_ref, sql=sql, fingerprint=sql_fingerprint(sql), sql_class=decision.sql_class, verdict=decision.verdict, reasons=decision.reasons, environment=resolved.environment, infra_id=resolved.infra_id, role=resolved.role, engine=resolved.engine, host=resolved.host, database=resolved.database, approval_required=approval_required, created_at=now, expires_at=now + review_cfg.ttl_seconds, idempotency_key=idempotency_key, explain_summary=explain_summary)
+    bound = copy.deepcopy(params) if params is not None else None
+    return ReviewRecord(
+        review_id=new_review_id(),
+        connection_ref=connection_ref,
+        sql=sql,
+        fingerprint=sql_fingerprint(sql),
+        sql_class=decision.sql_class,
+        verdict=decision.verdict,
+        reasons=decision.reasons,
+        environment=resolved.environment,
+        infra_id=resolved.infra_id,
+        role=resolved.role,
+        engine=resolved.engine,
+        host=resolved.host,
+        database=resolved.database,
+        approval_required=approval_required,
+        created_at=now,
+        expires_at=now + review_cfg.ttl_seconds,
+        idempotency_key=idempotency_key,
+        explain_summary=explain_summary,
+        params=bound,
+        params_fp=params_fingerprint(bound),
+    )

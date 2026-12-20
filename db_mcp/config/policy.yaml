@@ -1,0 +1,69 @@
+# Policy / limits only — infra credentials live in the local SQLite control DB (Admin UI).
+defaults:
+  timeout_ms: 1800000
+  max_rows: 100
+  server_max_rows: 1000
+policy:
+  allow_writes: false
+  deny_classes:
+  - ddl
+  - admin
+  - unknown
+  allow_read_infra_primary_server: false
+review:
+  enabled: true
+  require_review_for_writes: true
+  # Our working env is review — always require human approval for writes (no prod special-case).
+  require_approval_for_environments:
+  - review
+  - prod
+  auto_approve_review_allow_nonprod: false
+  allow_writes_via_approval: true
+  ttl_seconds: 900
+  require_review_for_reads: false
+hardening:
+  allowlists:
+    enabled: true
+    deny_unknown_procedures: true
+    procedures: []
+  redaction:
+    enabled: true
+    mask: '***'
+    column_names:
+    - password
+    - passwd
+    - secret
+    - token
+    - api_key
+    - apikey
+    - ssn
+    - credit_card
+    - card_number
+    value_patterns: []
+  audit:
+    enabled: true
+    backend: sqlite
+  circuit_breaker:
+    enabled: true
+    error_threshold: 10
+    window_seconds: 60
+    cooldown_seconds: 30
+limits:
+  single_statement_only: true
+  require_limit_on_select: true
+  forbid_select_star: false
+  min_timeout_ms: 1000
+  max_timeout_ms: 1800000
+  rate_limit_per_minute: 120
+  explain_gate:
+    enabled: false
+    mode: when_no_limit
+    max_total_cost: 50000
+    max_estimated_rows: 500000
+  by_environment:
+    review:
+      timeout_ms: 1800000
+      max_rows: 100
+    prod:
+      timeout_ms: 1800000
+      max_rows: 50

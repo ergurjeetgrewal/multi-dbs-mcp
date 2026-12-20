@@ -14,9 +14,12 @@ from db_mcp.models import Infra, ResolvedConnection
 from db_mcp.safety.policy import PolicyConfig, enforce_resolve_ro_server, evaluate_execute_policy
 from db_mcp.resolve.refs import ConnectionRefStore
 from db_mcp.resolve import lookup_catalog_targets, resolve_infra
-from db_mcp.safety.review import ReviewConfig, ReviewError, ReviewStore, build_review_record, review_sql, sql_fingerprint
+from db_mcp.safety.review import ReviewConfig, ReviewError, ReviewStore, build_review_record, params_fingerprint, review_sql, sql_fingerprint
 from db_mcp.safety.scrub import safe_error_message
 logger = logging.getLogger('db_mcp')
+
+def _params_match(reviewed: list[Any] | None, provided: list[Any] | None) -> bool:
+    return params_fingerprint(reviewed) == params_fingerprint(provided)
 
 class DatabaseService:
 
@@ -137,9 +140,22 @@ class DatabaseService:
             resolved = self._refs.get(connection_ref)
         except ConfigError as exc:
             return {'ok': False, 'connection_ref': connection_ref, 'error': {'code': 'INVALID_REF', 'message': str(exc)}}
-        classification = classify_sql(sql)
+        if not sql or not sql.strip():
+            return {'ok': False, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': 'unknown', 'error': {'code': 'INVALID_SQL', 'message': 'sql must be non-empty'}}
+        sql_text = sql.strip()
+        classification = classify_sql(sql_text, resolved.engine)
+        applied = {'timeout_ms': self._resolve_timeout(resolved, timeout_ms)}
+        decision = evaluate_execute_policy(sql_class=classification.sql_class, infra_role=resolved.role, policy=self._policy)
+        if not decision.allowed:
+            return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'error': {'code': decision.code, 'message': f'explain_sql: {decision.message}'}}
+        allow = evaluate_procedure_allowlist(sql_text, cfg=self._hardening.allowlists)
+        if not allow.allowed:
+            return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'error': {'code': allow.code, 'message': allow.message}, 'procedure': allow.procedure}
+        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits, engine=resolved.engine)
+        if not shape.allowed:
+            return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
         timeout = self._resolve_timeout(resolved, timeout_ms)
-        expl = run_explain(resolved, sql.strip(), timeout_ms=timeout)
+        expl = run_explain(resolved, sql_text, timeout_ms=timeout)
         return {'ok': expl.ok, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'explain': {'engine': expl.engine, 'summary': expl.summary, 'raw_preview': expl.raw_preview, 'error': expl.error}}
 
     def execute_sql(self, connection_ref: str, sql: str, *, timeout_ms: int | None=None, max_rows: int | None=None, params: list[Any] | None=None) -> dict[str, Any]:
@@ -150,7 +166,7 @@ class DatabaseService:
         if not sql or not sql.strip():
             return {'ok': False, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': 'unknown', 'error': {'code': 'INVALID_SQL', 'message': 'sql must be non-empty'}}
         sql_text = sql.strip()
-        classification = classify_sql(sql_text)
+        classification = classify_sql(sql_text, resolved.engine)
         fingerprint = sql_fingerprint(sql_text)
         rate_key = f'infra:{resolved.infra_id}'
         timeout = self._resolve_timeout(resolved, timeout_ms)
@@ -161,20 +177,23 @@ class DatabaseService:
             self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code='CIRCUIT_OPEN', sql_text=sql_text, sql_params=params)
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'error': {'code': 'CIRCUIT_OPEN', 'message': circuit_msg}}
         decision = evaluate_execute_policy(sql_class=classification.sql_class, infra_role=resolved.role, policy=self._policy)
+        # Review gate wins over allow_writes: when require_review_for_writes, never execute writes on the fast path.
+        if classification.sql_class == 'write' and self._review.enabled and self._review.require_review_for_writes:
+            logger.warning('review required ref=%s infra=%s class=write (require_review_for_writes)', connection_ref, resolved.infra_id)
+            message = 'Writes require review: submit_sql_for_review → (approve_review if needed) → execute_approved_sql'
+            if not decision.allowed:
+                message = f'{decision.message}. {message}'
+            self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code='REVIEW_REQUIRED', sql_text=sql_text, sql_params=params)
+            return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'rate': self._rate.snapshot(rate_key, per_minute=self._limits.rate_limit_per_minute), 'error': {'code': 'REVIEW_REQUIRED', 'message': message}}
         if not decision.allowed:
             logger.warning('policy denied ref=%s infra=%s class=%s role=%s', connection_ref, resolved.infra_id, classification.sql_class, resolved.role)
-            message = decision.message
-            code = decision.code
-            if classification.sql_class == 'write' and self._review.enabled and self._review.require_review_for_writes:
-                code = 'REVIEW_REQUIRED'
-                message = f'{decision.message}. Writes require Stage 04 review: submit_sql_for_review → (approve_review if needed) → execute_approved_sql'
-            self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code=code, sql_text=sql_text, sql_params=params)
-            return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'rate': self._rate.snapshot(rate_key, per_minute=self._limits.rate_limit_per_minute), 'error': {'code': code, 'message': message}}
+            self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code=decision.code, sql_text=sql_text, sql_params=params)
+            return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'rate': self._rate.snapshot(rate_key, per_minute=self._limits.rate_limit_per_minute), 'error': {'code': decision.code, 'message': decision.message}}
         allow = evaluate_procedure_allowlist(sql_text, cfg=self._hardening.allowlists)
         if not allow.allowed:
             self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code=allow.code, sql_text=sql_text, sql_params=params)
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'error': {'code': allow.code, 'message': allow.message}, 'procedure': allow.procedure}
-        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits)
+        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits, engine=resolved.engine)
         if not shape.allowed:
             self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code=shape.code, sql_text=sql_text, sql_params=params)
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'rate': self._rate.snapshot(rate_key, per_minute=self._limits.rate_limit_per_minute), 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
@@ -192,7 +211,7 @@ class DatabaseService:
         try:
             result = adapter_for(resolved).execute(resolved, sql_text, timeout_ms=timeout, max_rows=rows_cap, params=params)
             duration_ms = int((time.perf_counter() - started) * 1000)
-            cols, rows, redacted = redact_result(result.columns, result.rows, cfg=self._hardening.redaction)
+            cols, rows, redacted = redact_result(result.columns, result.rows, cfg=self._hardening.redaction, sql=sql_text)
             self._circuit.record_success(self._hardening.circuit_breaker)
             self._audit_event(action='execute_sql', ok=True, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=duration_ms, row_count=result.row_count, sql_text=sql_text, sql_params=params)
             logger.info('execute ok ref=%s infra=%s db=%s class=%s rows=%s duration_ms=%s', connection_ref, resolved.infra_id, resolved.database, classification.sql_class, result.row_count, duration_ms)
@@ -206,7 +225,7 @@ class DatabaseService:
             self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=duration_ms, error_code='QUERY_FAILED', sql_text=sql_text, sql_params=params)
             return {'ok': False, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'duration_ms': duration_ms, 'applied_limits': applied, 'rate': rate.details, 'fingerprint': fingerprint, 'error': {'code': 'QUERY_FAILED', 'message': safe_error_message(exc, resolved.secret_values())}}
 
-    def submit_sql_for_review(self, connection_ref: str, sql: str, *, idempotency_key: str | None=None, run_explain: bool=False, timeout_ms: int | None=None) -> dict[str, Any]:
+    def submit_sql_for_review(self, connection_ref: str, sql: str, *, idempotency_key: str | None=None, run_explain: bool=False, timeout_ms: int | None=None, params: list[Any] | None=None) -> dict[str, Any]:
         if not self._review.enabled:
             return {'ok': False, 'error': {'code': 'REVIEW_DISABLED', 'message': 'review.enabled is false in config'}}
         try:
@@ -216,13 +235,13 @@ class DatabaseService:
         if not sql or not sql.strip():
             return {'ok': False, 'connection_ref': connection_ref, 'error': {'code': 'INVALID_SQL', 'message': 'sql must be non-empty'}}
         sql_text = sql.strip()
-        decision = review_sql(sql_text, environment=resolved.environment, review_cfg=self._review)
+        decision = review_sql(sql_text, environment=resolved.environment, review_cfg=self._review, engine=resolved.engine)
         explain_summary = None
         if run_explain and decision.verdict != 'deny':
             timeout = self._resolve_timeout(resolved, timeout_ms)
             expl = run_explain(resolved, sql_text, timeout_ms=timeout)
             explain_summary = expl.summary if expl.ok else {'error': expl.error}
-        record = build_review_record(connection_ref=connection_ref, resolved=resolved, sql=sql_text, decision=decision, review_cfg=self._review, idempotency_key=idempotency_key, explain_summary=explain_summary)
+        record = build_review_record(connection_ref=connection_ref, resolved=resolved, sql=sql_text, decision=decision, review_cfg=self._review, idempotency_key=idempotency_key, explain_summary=explain_summary, params=params)
         stored = self._reviews.put(record)
         logger.info('review created id=%s verdict=%s class=%s infra=%s env=%s', stored.review_id, stored.verdict, stored.sql_class, stored.infra_id, stored.environment)
         return {'ok': True, 'denied': stored.verdict == 'deny', **stored.public_dict(), 'approval_message': stored.approval_message(), 'next_step': 'denied' if stored.verdict == 'deny' else 'approve_review' if stored.approval_required else 'execute_approved_sql'}
@@ -249,48 +268,56 @@ class DatabaseService:
         if not self._review.enabled:
             return {'ok': False, 'error': {'code': 'REVIEW_DISABLED', 'message': 'review.enabled is false in config'}}
         try:
-            rec = self._reviews.get(review_id)
+            preview = self._reviews.get(review_id)
         except ReviewError as exc:
             return {'ok': False, 'review_id': review_id, 'error': {'code': 'INVALID_REVIEW', 'message': str(exc)}}
-        if rec.verdict == 'deny':
-            return {'ok': False, 'denied': True, 'review_id': review_id, **rec.public_dict(), 'error': {'code': 'REVIEW_DENIED', 'message': 'Review verdict is deny; cannot execute'}}
-        if rec.consumed:
-            return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': 'REVIEW_CONSUMED', 'message': 'This review_id was already executed once'}}
-        if rec.approval_required:
-            if not approval_token or approval_token != rec.approval_token:
-                return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': 'APPROVAL_REQUIRED', 'message': 'Valid approval_token required. Call approve_review first.'}}
+        if params is not None and not _params_match(preview.params, params):
+            return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': 'PARAMS_MISMATCH', 'message': 'params must match the values bound at submit_sql_for_review (one-shot approved params)'}}
         try:
-            resolved = self._refs.get(rec.connection_ref)
+            resolved = self._refs.get(preview.connection_ref)
         except ConfigError as exc:
             return {'ok': False, 'review_id': review_id, 'error': {'code': 'INVALID_REF', 'message': str(exc)}}
-        if rec.sql_class == 'write' and resolved.role != 'write':
-            return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': rec.sql_class, 'error': {'code': 'POLICY_DENIED', 'message': f'Approved write still requires infra role=write (got role={resolved.role})'}}
-        if rec.sql_class == 'write' and (not (self._policy.allow_writes or self._review.allow_writes_via_approval)):
+        if preview.sql_class == 'write' and resolved.role != 'write':
+            return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': preview.sql_class, 'error': {'code': 'POLICY_DENIED', 'message': f'Approved write still requires infra role=write (got role={resolved.role})'}}
+        if preview.sql_class == 'write' and (not (self._policy.allow_writes or self._review.allow_writes_via_approval)):
             return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': 'POLICY_DENIED', 'message': 'Writes blocked: allow_writes and allow_writes_via_approval are false'}}
         circuit_ok, circuit_msg = self._circuit.check(self._hardening.circuit_breaker)
         if not circuit_ok:
             return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': 'CIRCUIT_OPEN', 'message': circuit_msg}}
-        allow = evaluate_procedure_allowlist(rec.sql, cfg=self._hardening.allowlists)
+        allow = evaluate_procedure_allowlist(preview.sql, cfg=self._hardening.allowlists)
         if not allow.allowed:
             return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': allow.code, 'message': allow.message}, 'procedure': allow.procedure}
         rate_key = f'infra:{resolved.infra_id}'
         timeout = self._resolve_timeout(resolved, timeout_ms)
         rows_cap = self._resolve_max_rows(resolved, max_rows)
         applied = {'timeout_ms': timeout, 'max_rows': rows_cap}
-        shape = evaluate_shape_guards(rec.sql, sql_class=rec.sql_class, limits=self._limits)
+        shape = evaluate_shape_guards(preview.sql, sql_class=preview.sql_class, limits=self._limits, engine=resolved.engine)
         if not shape.allowed:
-            return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': rec.sql_class, 'applied_limits': applied, 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
+            return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': preview.sql_class, 'applied_limits': applied, 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
         rate = self._rate.check(rate_key, per_minute=self._limits.rate_limit_per_minute)
         if not rate.allowed:
-            return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': rec.sql_class, 'applied_limits': applied, 'rate': rate.details, 'error': {'code': rate.code, 'message': rate.message}}
+            return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': preview.sql_class, 'applied_limits': applied, 'rate': rate.details, 'error': {'code': rate.code, 'message': rate.message}}
+        try:
+            rec = self._reviews.claim_for_execution(review_id, approval_token=approval_token)
+        except ReviewError as exc:
+            msg = str(exc)
+            code = 'INVALID_REVIEW'
+            low = msg.lower()
+            if 'already executed' in low or 'already claimed' in low:
+                code = 'REVIEW_CONSUMED'
+            elif 'approval_token' in low:
+                code = 'APPROVAL_REQUIRED'
+            elif 'deny' in low:
+                code = 'REVIEW_DENIED'
+            return {'ok': False, 'denied': True, 'review_id': review_id, 'error': {'code': code, 'message': msg}}
+        bound_params = rec.params if rec.params is not None else params
         started = time.perf_counter()
         try:
-            result = adapter_for(resolved).execute(resolved, rec.sql, timeout_ms=timeout, max_rows=rows_cap, params=params)
-            self._reviews.mark_consumed(review_id)
+            result = adapter_for(resolved).execute(resolved, rec.sql, timeout_ms=timeout, max_rows=rows_cap, params=bound_params)
             duration_ms = int((time.perf_counter() - started) * 1000)
-            cols, rows, redacted = redact_result(result.columns, result.rows, cfg=self._hardening.redaction)
+            cols, rows, redacted = redact_result(result.columns, result.rows, cfg=self._hardening.redaction, sql=rec.sql)
             self._circuit.record_success(self._hardening.circuit_breaker)
-            self._audit_event(action='execute_approved_sql', ok=True, connection_ref=rec.connection_ref, resolved=resolved, sql_class=rec.sql_class, fingerprint=rec.fingerprint, duration_ms=duration_ms, row_count=result.row_count, review_id=review_id, sql_text=rec.sql, sql_params=params)
+            self._audit_event(action='execute_approved_sql', ok=True, connection_ref=rec.connection_ref, resolved=resolved, sql_class=rec.sql_class, fingerprint=rec.fingerprint, duration_ms=duration_ms, row_count=result.row_count, review_id=review_id, sql_text=rec.sql, sql_params=bound_params)
             logger.info('execute_approved ok review=%s infra=%s class=%s rows=%s duration_ms=%s', review_id, resolved.infra_id, rec.sql_class, result.row_count, duration_ms)
             out: dict[str, Any] = {'ok': True, 'review_id': review_id, 'connection_ref': rec.connection_ref, **resolved.public_dict(), 'sql_class': rec.sql_class, 'columns': cols, 'rows': rows, 'row_count': result.row_count, 'truncated': result.truncated, 'redacted': redacted, 'duration_ms': duration_ms, 'applied_limits': applied, 'rate': rate.details, 'fingerprint': rec.fingerprint}
             if result.rows_affected is not None:
@@ -299,7 +326,7 @@ class DatabaseService:
         except Exception as exc:
             duration_ms = int((time.perf_counter() - started) * 1000)
             self._circuit.record_failure(self._hardening.circuit_breaker)
-            self._audit_event(action='execute_approved_sql', ok=False, connection_ref=rec.connection_ref, resolved=resolved, sql_class=rec.sql_class, fingerprint=rec.fingerprint, duration_ms=duration_ms, review_id=review_id, error_code='QUERY_FAILED', sql_text=rec.sql, sql_params=params)
+            self._audit_event(action='execute_approved_sql', ok=False, connection_ref=rec.connection_ref, resolved=resolved, sql_class=rec.sql_class, fingerprint=rec.fingerprint, duration_ms=duration_ms, review_id=review_id, error_code='QUERY_FAILED', sql_text=rec.sql, sql_params=bound_params)
             return {'ok': False, 'review_id': review_id, 'connection_ref': rec.connection_ref, **resolved.public_dict(), 'sql_class': rec.sql_class, 'duration_ms': duration_ms, 'applied_limits': applied, 'error': {'code': 'QUERY_FAILED', 'message': safe_error_message(exc, resolved.secret_values())}}
 
     def _audit_event(self, *, action: str, ok: bool, connection_ref: str, resolved: ResolvedConnection, sql_class: str, fingerprint: str, duration_ms: int, row_count: int | None=None, review_id: str | None=None, error_code: str | None=None, sql_text: str | None=None, sql_params: list[Any] | None=None) -> None:
