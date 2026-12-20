@@ -143,7 +143,7 @@ class DatabaseService:
         if not sql or not sql.strip():
             return {'ok': False, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': 'unknown', 'error': {'code': 'INVALID_SQL', 'message': 'sql must be non-empty'}}
         sql_text = sql.strip()
-        classification = classify_sql(sql_text)
+        classification = classify_sql(sql_text, resolved.engine)
         applied = {'timeout_ms': self._resolve_timeout(resolved, timeout_ms)}
         decision = evaluate_execute_policy(sql_class=classification.sql_class, infra_role=resolved.role, policy=self._policy)
         if not decision.allowed:
@@ -151,7 +151,7 @@ class DatabaseService:
         allow = evaluate_procedure_allowlist(sql_text, cfg=self._hardening.allowlists)
         if not allow.allowed:
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'error': {'code': allow.code, 'message': allow.message}, 'procedure': allow.procedure}
-        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits)
+        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits, engine=resolved.engine)
         if not shape.allowed:
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
         timeout = self._resolve_timeout(resolved, timeout_ms)
@@ -166,7 +166,7 @@ class DatabaseService:
         if not sql or not sql.strip():
             return {'ok': False, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': 'unknown', 'error': {'code': 'INVALID_SQL', 'message': 'sql must be non-empty'}}
         sql_text = sql.strip()
-        classification = classify_sql(sql_text)
+        classification = classify_sql(sql_text, resolved.engine)
         fingerprint = sql_fingerprint(sql_text)
         rate_key = f'infra:{resolved.infra_id}'
         timeout = self._resolve_timeout(resolved, timeout_ms)
@@ -193,7 +193,7 @@ class DatabaseService:
         if not allow.allowed:
             self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code=allow.code, sql_text=sql_text, sql_params=params)
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'error': {'code': allow.code, 'message': allow.message}, 'procedure': allow.procedure}
-        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits)
+        shape = evaluate_shape_guards(sql_text, sql_class=classification.sql_class, limits=self._limits, engine=resolved.engine)
         if not shape.allowed:
             self._audit_event(action='execute_sql', ok=False, connection_ref=connection_ref, resolved=resolved, sql_class=classification.sql_class, fingerprint=fingerprint, duration_ms=0, error_code=shape.code, sql_text=sql_text, sql_params=params)
             return {'ok': False, 'denied': True, 'connection_ref': connection_ref, **resolved.public_dict(), 'sql_class': classification.sql_class, 'statement_classes': list(classification.statements), 'applied_limits': applied, 'rate': self._rate.snapshot(rate_key, per_minute=self._limits.rate_limit_per_minute), 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
@@ -235,7 +235,7 @@ class DatabaseService:
         if not sql or not sql.strip():
             return {'ok': False, 'connection_ref': connection_ref, 'error': {'code': 'INVALID_SQL', 'message': 'sql must be non-empty'}}
         sql_text = sql.strip()
-        decision = review_sql(sql_text, environment=resolved.environment, review_cfg=self._review)
+        decision = review_sql(sql_text, environment=resolved.environment, review_cfg=self._review, engine=resolved.engine)
         explain_summary = None
         if run_explain and decision.verdict != 'deny':
             timeout = self._resolve_timeout(resolved, timeout_ms)
@@ -291,7 +291,7 @@ class DatabaseService:
         timeout = self._resolve_timeout(resolved, timeout_ms)
         rows_cap = self._resolve_max_rows(resolved, max_rows)
         applied = {'timeout_ms': timeout, 'max_rows': rows_cap}
-        shape = evaluate_shape_guards(preview.sql, sql_class=preview.sql_class, limits=self._limits)
+        shape = evaluate_shape_guards(preview.sql, sql_class=preview.sql_class, limits=self._limits, engine=resolved.engine)
         if not shape.allowed:
             return {'ok': False, 'denied': True, 'review_id': review_id, **resolved.public_dict(), 'sql_class': preview.sql_class, 'applied_limits': applied, 'error': {'code': shape.code, 'message': shape.message}, 'limits': shape.details}
         rate = self._rate.check(rate_key, per_minute=self._limits.rate_limit_per_minute)
@@ -303,7 +303,7 @@ class DatabaseService:
             msg = str(exc)
             code = 'INVALID_REVIEW'
             low = msg.lower()
-            if 'already executed' in low:
+            if 'already executed' in low or 'already claimed' in low:
                 code = 'REVIEW_CONSUMED'
             elif 'approval_token' in low:
                 code = 'APPROVAL_REQUIRED'

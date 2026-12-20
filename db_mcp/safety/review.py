@@ -47,8 +47,8 @@ _UPDATE_DELETE = re.compile('^\\s*(UPDATE|DELETE)\\b', re.I)
 _HAS_WHERE = re.compile('\\bWHERE\\b', re.I)
 _COMMENT_INJECTION = re.compile('/\\*!|/(\\*|/)|\\bOR\\s+1\\s*=\\s*1\\b|\\bUNION\\s+SELECT\\b', re.I)
 
-def review_sql(sql: str, *, environment: str, review_cfg: ReviewConfig) -> ReviewDecision:
-    classification = classify_sql(sql)
+def review_sql(sql: str, *, environment: str, review_cfg: ReviewConfig, engine: str | None=None) -> ReviewDecision:
+    classification = classify_sql(sql, engine)
     reasons: list[str] = []
     text = sql or ''
     if classification.sql_class in ('ddl', 'admin', 'unknown'):
