@@ -6,6 +6,7 @@ data/*.sqlite
 data/*.sqlite-*
 !.gitkeep
 .tmp-db-mcp-home/
+.sandbox-npm-test/
 
 # Python
 .venv/
