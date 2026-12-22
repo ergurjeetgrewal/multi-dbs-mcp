@@ -112,10 +112,12 @@ After `pipx` / `uv tool install`, you can use `"command": "multi-dbs-mcp"` with 
 1. **`list_infras` / `resolve_connection`** — pick an infra (direct or catalog multi-tenant) and get a short-lived `connection_ref` (no passwords in tool output).
 2. **Reads** — `execute_sql` on `connection_ref` when policy classifies the statement as a read.
 3. **Writes** — `submit_sql_for_review` → **`approve_review`** (human elicitation popup) → **`execute_approved_sql`** (second popup before the database runs).
+4. **Procedures** — allowlisted `CALL`/`EXEC` only via `submit_procedure_for_review` → **`approve_procedure`** → **`execute_approved_procedure`** (scale check + two human popups). Manage the allowlist in Admin **Policy**.
+5. **Performance** — `start_query_session` / `end_query_session` (optional `client_key` for concurrent clients); pass `session_id` on executes; inspect with `get_query_performance` / `compare_query_performance` or Admin **Performance**.
 
 Helpers: `classify_sql`, `explain_sql`, `lookup_targets`, `ping_connection`, `search_audit`, `get_admin_url`.
 
-Defaults and limits come from [`config/policy.yaml`](config/policy.yaml) (overridable per deployment).
+Defaults and limits come from [`config/policy.yaml`](config/policy.yaml); curated overrides are editable in Admin **Policy** (SQLite merge + live reload when Admin is mounted on the MCP process).
 
 ## MCP tools
 
@@ -130,10 +132,15 @@ Defaults and limits come from [`config/policy.yaml`](config/policy.yaml) (overri
 | `ping_connection` | `SELECT 1` health check | Read-only |
 | `classify_sql` | Classify SQL without executing | Read-only |
 | `explain_sql` | Plan / estimate without full execute | Read-only |
-| `execute_sql` | Run SQL (read fast path; writes return review required) | Read path; write blocked |
+| `execute_sql` | Run SQL (read fast path; writes / CALL return gated codes) | Read path; write/proc blocked |
 | `submit_sql_for_review` | Safety review → `review_id` | Prepares write |
 | `approve_review` | Human approval (elicitation) → `approval_token` | Write gate |
 | `execute_approved_sql` | Run reviewed write after second human confirm | **Destructive** (DB write) |
+| `submit_procedure_for_review` | Allowlist + scale review for CALL/EXEC | Prepares procedure |
+| `approve_procedure` | Human approval for procedure review | Procedure gate |
+| `execute_approved_procedure` | Run approved CALL/EXEC after second confirm | **Destructive** (DB exec) |
+| `start_query_session` / `end_query_session` | Open/close timed performance session | Metadata |
+| `get_query_performance` / `compare_query_performance` | Session runs / side-by-side timings | Read-only metadata |
 | `search_audit` | Query SQLite audit log | Read-only metadata |
 
 ## Safety model
@@ -148,7 +155,7 @@ Safety is enforced in layers before any statement hits your databases:
 
 **Human-in-the-loop execution** — [`db_mcp/server.py`](db_mcp/server.py): `approve_review` and `execute_approved_sql` use MCP **elicitation** popups (`HumanWriteApproval`). Agents cannot complete a write without a person checking **Approve** twice (review step + execute step).
 
-**Hardening** — [`config/policy.yaml`](config/policy.yaml): procedure allowlists (unknown `CALL`/`EXEC` denied by default), column redaction for sensitive names (`password`, `token`, `ssn`, …), SQLite **audit** log, and a **circuit breaker** on repeated errors.
+**Hardening** — [`config/policy.yaml`](config/policy.yaml): procedure allowlists (unknown `CALL`/`EXEC` denied by default; allowlisted procs use the dedicated procedure tools), column redaction for sensitive names (`password`, `token`, `ssn`, …), SQLite **audit** log, and a **circuit breaker** on repeated errors. Edit allowlist and curated policy knobs in Admin **Policy** (stored as SQLite overrides).
 
 **Credentials** — infra passwords live in a local SQLite control DB, encrypted with `DB_MCP_CREDS_KEY` from your data-home `.env` ([`db_mcp/auth/crypto.py`](db_mcp/auth/crypto.py)). They are not returned by MCP tools.
 

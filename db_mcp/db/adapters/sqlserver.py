@@ -1,12 +1,23 @@
 from __future__ import annotations
 from typing import Any
-import pyodbc
 from db_mcp.db.adapters.base import AdapterResult, DatabaseAdapter
 from db_mcp.db.adapters.tls import sqlserver_trust_server_certificate
 from db_mcp.models import ResolvedConnection
 from db_mcp.db.serialize import rows_to_jsonable
 
+
+def _pyodbc():
+    try:
+        import pyodbc
+    except ImportError as exc:
+        raise RuntimeError(
+            "pyodbc is required for SQL Server (and system ODBC libraries must be installed)"
+        ) from exc
+    return pyodbc
+
+
 def _pick_driver() -> str:
+    pyodbc = _pyodbc()
     drivers = [d for d in pyodbc.drivers() if 'SQL Server' in d]
     for preferred in ('ODBC Driver 18 for SQL Server', 'ODBC Driver 17 for SQL Server', 'SQL Server'):
         if preferred in drivers:
@@ -17,7 +28,8 @@ def _pick_driver() -> str:
 
 class SQLServerAdapter(DatabaseAdapter):
 
-    def _connect(self, resolved: ResolvedConnection, *, timeout_ms: int) -> pyodbc.Connection:
+    def _connect(self, resolved: ResolvedConnection, *, timeout_ms: int) -> Any:
+        pyodbc = _pyodbc()
         drv = _pick_driver()
         query_timeout_s = max(1, timeout_ms // 1000)
         # Login should fail fast; statement timeout can be much longer (e.g. 30m).

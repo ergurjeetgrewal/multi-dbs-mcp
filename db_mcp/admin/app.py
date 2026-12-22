@@ -4,6 +4,7 @@ import json
 import os
 import logging
 from html import escape
+from collections.abc import Callable
 from typing import Any
 
 import uvicorn
@@ -22,11 +23,20 @@ from db_mcp.admin.security import (
 from db_mcp.admin.ui import ADMIN_PREFIX, shell
 from db_mcp.auth.db import AuthDatabase
 from db_mcp.auth.settings import load_auth_settings, load_dotenv_auth
+from db_mcp.config.policy_overrides import (
+    curated_overrides_from_form,
+    load_effective_policy_blocks,
+    validate_policy_overrides,
+)
 
 logger = logging.getLogger("db_mcp.admin.app")
 
 
-def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
+def create_admin_app(
+    *,
+    prefix: str = ADMIN_PREFIX,
+    on_policy_reload: Callable[[], dict[str, Any]] | None = None,
+) -> Starlette:
     """Open admin UI (no login). Mounted at /admin on the MCP HTTP process."""
     load_dotenv_auth()
     settings = load_auth_settings()
@@ -66,6 +76,7 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
     async def dashboard(request: Request) -> Response:
         infras = store.list_rows()
         audit_n = auth_db.count_audit()
+        open_sessions = auth_db.count_query_sessions(status="open")
         recent = auth_db.search_audit(limit=8)
         tr = "".join(
             f"<tr><td><a href='{p}/audit/{escape(str(r.get('id')))}'>{escape(str(r.get('ts') or ''))}</a></td>"
@@ -79,6 +90,7 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
         <div class="stats">
           <div class="stat"><div class="n">{len(infras)}</div><div class="l">Infras</div></div>
           <div class="stat"><div class="n">{audit_n}</div><div class="l">Audit events</div></div>
+          <div class="stat"><div class="n">{open_sessions}</div><div class="l">Open sessions</div></div>
         </div>
         <div class="card">
           <h2>Recent audit</h2>
@@ -86,7 +98,9 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
             <thead><tr><th>when</th><th>user</th><th>action</th><th>ok</th><th>infra</th></tr></thead>
             <tbody>{tr}</tbody>
           </table>
-          <p><a href="{p}/audit">Open audit browser →</a></p>
+          <p><a href="{p}/audit">Open audit browser →</a>
+             · <a href="{p}/performance">Performance →</a>
+             · <a href="{p}/policy">Policy →</a></p>
         </div>"""
         return _page(request, "Dashboard", body, "dash")
 
@@ -543,6 +557,212 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
         </div>"""
         return _page(request, "Audit detail", body, "audit")
 
+    # ---- Performance ----
+
+    async def performance_list(request: Request) -> Response:
+        client_key = (request.query_params.get("client_key") or "").strip() or None
+        status = (request.query_params.get("status") or "").strip() or None
+        rows = auth_db.list_query_sessions(client_key=client_key, status=status, limit=100)
+        tr = "".join(
+            f"<tr><td><a href='{p}/performance/{escape(str(r.get('id')))}'>"
+            f"<code>{escape(str(r.get('id') or ''))}</code></a></td>"
+            f"<td>{escape(str(r.get('client_key') or '—'))}</td>"
+            f"<td>{escape(str(r.get('label') or '—'))}</td>"
+            f"<td><span class='badge {'ok' if r.get('status')=='open' else 'muted'}'>"
+            f"{escape(str(r.get('status') or ''))}</span></td>"
+            f"<td>{escape(str(r.get('run_count') or 0))}</td>"
+            f"<td>{escape(str(r.get('total_duration_ms') or 0))}</td>"
+            f"<td>{escape(str(r.get('started_at') or ''))}</td></tr>"
+            for r in rows
+        ) or "<tr><td colspan='7' class='hint'>No query sessions yet. Use start_query_session via MCP.</td></tr>"
+        body = f"""
+        <div class="card">
+          <h1>Performance</h1>
+          <p class="hint">MCP query sessions with per-run timings. Open a session before compare runs.</p>
+          <form class="filters" method="get" action="{p}/performance">
+            <div><label>client_key</label><input name="client_key" value="{escape(client_key or '')}"/></div>
+            <div><label>status</label>
+              <select name="status">
+                <option value="" {"selected" if not status else ""}>any</option>
+                <option value="open" {"selected" if status=="open" else ""}>open</option>
+                <option value="closed" {"selected" if status=="closed" else ""}>closed</option>
+              </select>
+            </div>
+            <div><button type="submit">Filter</button></div>
+          </form>
+          <table>
+            <thead><tr><th>session</th><th>client</th><th>label</th><th>status</th>
+            <th>runs</th><th>total ms</th><th>started</th></tr></thead>
+            <tbody>{tr}</tbody>
+          </table>
+        </div>"""
+        return _page(request, "Performance", body, "perf")
+
+    async def performance_detail(request: Request) -> Response:
+        sid = request.path_params["session_id"]
+        session = auth_db.get_query_session(sid)
+        if session is None:
+            return HTMLResponse(
+                shell("Missing", "<p class='err'>Session not found</p>", email="user", active="perf", prefix=p),
+                404,
+            )
+        runs = auth_db.list_query_runs(sid, limit=500, order_by_duration=True)
+        tr = "".join(
+            f"<tr><td>{escape(str(r.get('ts') or ''))}</td>"
+            f"<td>{escape(str(r.get('action') or ''))}</td>"
+            f"<td>{'ok' if r.get('ok') else 'fail'}</td>"
+            f"<td>{escape(str(r.get('duration_ms') if r.get('duration_ms') is not None else '—'))}</td>"
+            f"<td>{escape(str(r.get('row_count') if r.get('row_count') is not None else '—'))}</td>"
+            f"<td>{escape(str(r.get('infra_id') or '—'))}</td>"
+            f"<td>{escape(str(r.get('procedure_name') or '—'))}</td>"
+            f"<td><code>{escape(str(r.get('fingerprint') or '—'))}</code></td>"
+            f"<td>{escape(str(r.get('sql_preview') or '—'))}</td>"
+            f"<td>{('<a href=\"' + p + '/audit/' + escape(str(r.get('audit_event_id'))) + '\">audit</a>') if r.get('audit_event_id') else '—'}</td></tr>"
+            for r in runs
+        ) or "<tr><td colspan='10' class='hint'>No runs in this session.</td></tr>"
+        body = f"""
+        <div class="card">
+          <h1>Session detail</h1>
+          <p><a href="{p}/performance">← Back</a></p>
+          <table>
+            <tr><th>id</th><td><code>{escape(str(session.get('id') or ''))}</code></td></tr>
+            <tr><th>client_key</th><td>{escape(str(session.get('client_key') or ''))}</td></tr>
+            <tr><th>label</th><td>{escape(str(session.get('label') or '—'))}</td></tr>
+            <tr><th>status</th><td>{escape(str(session.get('status') or ''))}</td></tr>
+            <tr><th>runs</th><td>{escape(str(session.get('run_count') or 0))}
+              (ok {escape(str(session.get('ok_count') or 0))} / fail {escape(str(session.get('fail_count') or 0))})</td></tr>
+            <tr><th>total_duration_ms</th><td>{escape(str(session.get('total_duration_ms') or 0))}</td></tr>
+            <tr><th>started</th><td>{escape(str(session.get('started_at') or ''))}</td></tr>
+            <tr><th>ended</th><td>{escape(str(session.get('ended_at') or '—'))}</td></tr>
+          </table>
+          <h2>Runs (by duration)</h2>
+          <table>
+            <thead><tr><th>when</th><th>action</th><th>ok</th><th>ms</th><th>rows</th>
+            <th>infra</th><th>proc</th><th>fp</th><th>sql</th><th>audit</th></tr></thead>
+            <tbody>{tr}</tbody>
+          </table>
+        </div>"""
+        return _page(request, "Session detail", body, "perf")
+
+    # ---- Policy ----
+
+    def _policy_form_values() -> dict[str, Any]:
+        _policy, limits_cfg, review_cfg, hardening_cfg, defaults, yaml_path, overrides = (
+            load_effective_policy_blocks(auth_db=auth_db)
+        )
+        procs = list(hardening_cfg.allowlists.procedures)
+        max_rows = defaults.get("max_rows", 100) if isinstance(defaults, dict) else 100
+        return {
+            "yaml_path": yaml_path,
+            "has_overrides": bool(overrides),
+            "allow_writes": _policy.allow_writes,
+            "allow_writes_via_approval": review_cfg.allow_writes_via_approval,
+            "rate_limit_per_minute": limits_cfg.rate_limit_per_minute,
+            "max_rows": max_rows,
+            "max_total_cost": limits_cfg.explain_gate.max_total_cost,
+            "max_estimated_rows": limits_cfg.explain_gate.max_estimated_rows,
+            "allowlists_enabled": hardening_cfg.allowlists.enabled,
+            "deny_unknown_procedures": hardening_cfg.allowlists.deny_unknown_procedures,
+            "procedures": "\n".join(procs),
+            "require_scale_check": hardening_cfg.procedures.require_scale_check,
+        }
+
+    async def policy_get(request: Request) -> Response:
+        vals = _policy_form_values()
+        csrf = csrf_token_for_request(request)
+        flash = request.query_params.get("saved")
+        flash_html = (
+            '<p class="ok">Policy overrides saved and reloaded into the running server.</p>'
+            if flash == "1"
+            else (
+                '<p class="ok">Policy overrides saved. Restart MCP if Admin runs standalone.</p>'
+                if flash == "2"
+                else ""
+            )
+        )
+        err = request.query_params.get("err")
+        err_html = f'<p class="err">{escape(err)}</p>' if err else ""
+        body = f"""
+        <div class="card">
+          <h1>Policy</h1>
+          <p class="hint">Curated overrides stored in the local control DB (merged over YAML defaults).
+          Bootstrap YAML: <code>{escape(str(vals['yaml_path'] or '—'))}</code>
+          {" · <span class='badge ok'>overrides active</span>" if vals["has_overrides"] else " · <span class='badge muted'>defaults only</span>"}</p>
+          {flash_html}{err_html}
+          <form method="post" action="{p}/policy">
+            <input type="hidden" name="csrf" value="{escape(csrf)}"/>
+            <h2>Writes</h2>
+            <div class="row">
+              <div><label><input type="checkbox" name="allow_writes" {"checked" if vals["allow_writes"] else ""}/> allow_writes</label></div>
+              <div><label><input type="checkbox" name="allow_writes_via_approval" {"checked" if vals["allow_writes_via_approval"] else ""}/> allow_writes_via_approval</label></div>
+            </div>
+            <h2>Limits</h2>
+            <div class="row">
+              <div><label>rate_limit_per_minute</label>
+                <input name="rate_limit_per_minute" type="number" value="{escape(str(vals['rate_limit_per_minute']))}"/></div>
+              <div><label>defaults.max_rows</label>
+                <input name="max_rows" type="number" value="{escape(str(vals['max_rows']))}"/></div>
+            </div>
+            <div class="row">
+              <div><label>explain max_total_cost</label>
+                <input name="max_total_cost" type="number" step="any" value="{escape(str(vals['max_total_cost']))}"/></div>
+              <div><label>explain max_estimated_rows</label>
+                <input name="max_estimated_rows" type="number" value="{escape(str(vals['max_estimated_rows']))}"/></div>
+            </div>
+            <h2>Procedure allowlist</h2>
+            <div class="row">
+              <div><label><input type="checkbox" name="allowlists_enabled" {"checked" if vals["allowlists_enabled"] else ""}/> allowlists.enabled</label></div>
+              <div><label><input type="checkbox" name="deny_unknown_procedures" {"checked" if vals["deny_unknown_procedures"] else ""}/> deny_unknown_procedures</label></div>
+            </div>
+            <label>procedures (one name per line)</label>
+            <textarea name="procedures" rows="8" placeholder="usp_my_proc">{escape(str(vals['procedures']))}</textarea>
+            <label><input type="checkbox" name="require_scale_check" {"checked" if vals["require_scale_check"] else ""}/> require_scale_check on procedure path</label>
+            <div><button type="submit">Save overrides</button></div>
+          </form>
+        </div>"""
+        return _page(request, "Policy", body, "policy", csrf=csrf)
+
+    async def policy_post(request: Request) -> Response:
+        form = await request.form()
+        bad = await _reject_if_unsafe(request, form)
+        if bad is not None:
+            return bad
+        overrides = curated_overrides_from_form(dict(form))
+        errors = validate_policy_overrides(overrides)
+        if errors:
+            from urllib.parse import quote
+
+            return RedirectResponse(
+                f"{p}/policy?err={quote(', '.join(errors), safe='')}",
+                status_code=303,
+            )
+        auth_db.upsert_policy_overrides(overrides)
+        try:
+            auth_db.insert_audit_event(
+                {
+                    "action": "policy_update",
+                    "ok": True,
+                    "infra_id": None,
+                    "sql_class": None,
+                    "fingerprint": None,
+                    "duration_ms": 0,
+                    "sql_text": json.dumps(overrides),
+                }
+            )
+        except Exception as exc:
+            logger.warning("policy_update audit failed: %s", exc)
+        reloaded = False
+        if on_policy_reload is not None:
+            try:
+                on_policy_reload()
+                reloaded = True
+            except Exception as exc:
+                logger.warning("policy reload callback failed: %s", exc)
+        return RedirectResponse(
+            f"{p}/policy?saved={'1' if reloaded else '2'}",
+            status_code=303,
+        )
+
     routes = [
         Route(f"{p}/health", health, methods=["GET"]),
         Route(f"{p}", dashboard, methods=["GET"]),
@@ -553,6 +773,10 @@ def create_admin_app(*, prefix: str = ADMIN_PREFIX) -> Starlette:
         Route(f"{p}/infras/{{infra_id}}", edit_get, methods=["GET"]),
         Route(f"{p}/infras/{{infra_id}}", edit_post, methods=["POST"]),
         Route(f"{p}/infras/{{infra_id}}/disable", toggle_enable, methods=["POST"]),
+        Route(f"{p}/performance", performance_list, methods=["GET"]),
+        Route(f"{p}/performance/{{session_id}}", performance_detail, methods=["GET"]),
+        Route(f"{p}/policy", policy_get, methods=["GET"]),
+        Route(f"{p}/policy", policy_post, methods=["POST"]),
         Route(f"{p}/audit", audit_list, methods=["GET"]),
         Route(f"{p}/audit/{{event_id}}", audit_detail, methods=["GET"]),
     ]

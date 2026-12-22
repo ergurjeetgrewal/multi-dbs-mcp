@@ -87,6 +87,8 @@ def shell(title: str, body: str, *, email: str = "user", active: str, prefix: st
     nav = (
         link("/", "Dashboard", "dash")
         + link("/infras", "Infras", "infras")
+        + link("/performance", "Performance", "perf")
+        + link("/policy", "Policy", "policy")
         + link("/audit", "Audit", "audit")
     )
     return f"""<!DOCTYPE html>
