@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, cast  # Any used by load_config(auth_db=...)
 
 import yaml
 
@@ -208,7 +208,7 @@ def _load_infras_from_env_yaml(raw: dict[str, Any], global_defaults: dict[str, A
     return out
 
 
-def load_config(path: Path | None = None) -> AppConfig:
+def load_config(path: Path | None = None, *, auth_db: Any | None = None) -> AppConfig:
     load_dotenv_auth()
     settings = load_auth_settings()
     config_path = path or _resolve_config_path()
@@ -218,15 +218,32 @@ def load_config(path: Path | None = None) -> AppConfig:
         raw = {}
     if not isinstance(raw, dict):
         raise ConfigError("Config root must be a mapping")
+
+    # Merge SQLite Admin policy overrides over YAML defaults when control DB is available.
+    try:
+        from db_mcp.auth.db import AuthDatabase
+        from db_mcp.config.policy_overrides import deep_merge, get_overrides_raw
+
+        db = auth_db if auth_db is not None else AuthDatabase(settings)
+        try:
+            db.migrate_control_db()
+        except Exception:
+            pass
+        overrides = get_overrides_raw(db)
+        if overrides:
+            raw = deep_merge(raw, overrides)
+    except Exception:
+        pass
+
     policy, limits_cfg, review_cfg, hardening_cfg, global_defaults = _load_policy_blocks(raw)
 
     if settings.infra_source == "db":
         from db_mcp.admin.infra_store import InfraStore
         from db_mcp.auth.db import AuthDatabase
 
-        auth_db = AuthDatabase(settings)
-        auth_db.init_schema()
-        store = InfraStore(auth_db, settings)
+        control_db = auth_db if auth_db is not None else AuthDatabase(settings)
+        control_db.init_schema()
+        store = InfraStore(control_db, settings)
         infras = store.load_infras(global_defaults=global_defaults)
     else:
         infras = _load_infras_from_env_yaml(raw, global_defaults)

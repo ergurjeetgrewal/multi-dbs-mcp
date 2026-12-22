@@ -59,12 +59,17 @@ mcp = MCPServer(
         "Writes (INSERT/UPDATE/DELETE): never use execute_sql. "
         "Flow: submit_sql_for_review → approve_review (human popup) → "
         "execute_approved_sql (second human popup before run). "
+        "CALL/EXEC: never use execute_sql. Allowlisted procedures only via "
+        "submit_procedure_for_review → approve_procedure → execute_approved_procedure. "
+        "Unknown procedures stay denied; manage allowlist in Admin Policy. "
+        "Performance: start_query_session (optional client_key) before compare runs, "
+        "pass session_id/client_key on executes, then end_query_session and "
+        "get_query_performance / compare_query_performance. "
         "Use classify_sql / explain_sql / search_audit as helpers. "
         "Use get_admin_url when the user needs the local Admin UI link/port. "
         "Direct infras: resolve with infra_id only. "
         "Catalog infras: resolve with infra_id + target_id. "
-        "Unknown CALL/EXEC denied unless allowlisted. Never ask for or print passwords. "
-        "HTTP: open local mode — no OAuth/login required."
+        "Never ask for or print passwords. HTTP: open local mode — no OAuth/login."
     ),
     version=__version__,
 )
@@ -196,13 +201,20 @@ def explain_sql(
     return _json(get_service().explain_sql(connection_ref, sql, timeout_ms=timeout_ms))
 
 
-@mcp.tool(description="Execute SQL on connection_ref (read fast path). Writes return REVIEW_REQUIRED.")
+@mcp.tool(
+    description=(
+        "Execute SQL on connection_ref (read fast path). Writes return REVIEW_REQUIRED. "
+        "CALL/EXEC returns PROCEDURE_PATH_REQUIRED. Optional session_id/client_key attach timings."
+    )
+)
 def execute_sql(
     connection_ref: str,
     sql: str,
     timeout_ms: int | None = None,
     max_rows: int | None = None,
     params: list[Any] | None = None,
+    session_id: str | None = None,
+    client_key: str | None = None,
 ) -> str:
     return _json(
         get_service().execute_sql(
@@ -211,6 +223,64 @@ def execute_sql(
             timeout_ms=timeout_ms,
             max_rows=max_rows,
             params=params,
+            session_id=session_id,
+            client_key=client_key,
+        )
+    )
+
+
+@mcp.tool(
+    description=(
+        "Start a query performance session. Pass distinct client_key for concurrent clients. "
+        "Returns SESSION_ALREADY_OPEN if that client already has an open session."
+    )
+)
+def start_query_session(
+    label: str | None = None,
+    client_key: str | None = None,
+) -> str:
+    return _json(get_service().start_query_session(label=label, client_key=client_key))
+
+
+@mcp.tool(description="Close a query session and persist total duration / run totals.")
+def end_query_session(session_id: str) -> str:
+    return _json(get_service().end_query_session(session_id))
+
+
+@mcp.tool(
+    description=(
+        "Fetch performance for one session_id (runs + totals), or list recent sessions "
+        "(optionally filtered by client_key)."
+    )
+)
+def get_query_performance(
+    session_id: str | None = None,
+    client_key: str | None = None,
+    limit: int = 100,
+) -> str:
+    return _json(
+        get_service().get_query_performance(
+            session_id=session_id, client_key=client_key, limit=limit
+        )
+    )
+
+
+@mcp.tool(
+    description=(
+        "Compare timings across session_ids, fingerprints, and/or run_ids "
+        "(e.g. two sprocs or alternate queries)."
+    )
+)
+def compare_query_performance(
+    session_ids: list[str] | None = None,
+    fingerprints: list[str] | None = None,
+    run_ids: list[str] | None = None,
+) -> str:
+    return _json(
+        get_service().compare_query_performance(
+            session_ids=session_ids,
+            fingerprints=fingerprints,
+            run_ids=run_ids,
         )
     )
 
@@ -351,6 +421,8 @@ async def execute_approved_sql(
     timeout_ms: int | None = None,
     max_rows: int | None = None,
     params: list[Any] | None = None,
+    session_id: str | None = None,
+    client_key: str | None = None,
 ) -> str:
     preview = get_service().get_review(review_id)
     if not preview.get("ok"):
@@ -370,19 +442,114 @@ async def execute_approved_sql(
             timeout_ms=timeout_ms,
             max_rows=max_rows,
             params=params,
+            session_id=session_id,
+            client_key=client_key,
         )
     )
 
 
-@mcp.tool(description="Search immutable audit log by fingerprint and/or infra_id.")
+@mcp.tool(
+    description=(
+        "Review an allowlisted CALL/EXEC: pattern + scale check, return review_id. "
+        "Unknown procedures denied. Does not execute."
+    )
+)
+def submit_procedure_for_review(
+    connection_ref: str,
+    sql: str,
+    idempotency_key: str | None = None,
+    timeout_ms: int | None = None,
+) -> str:
+    return _json(
+        get_service().submit_procedure_for_review(
+            connection_ref,
+            sql,
+            idempotency_key=idempotency_key,
+            timeout_ms=timeout_ms,
+        )
+    )
+
+
+@mcp.tool(
+    description=(
+        "Human approval popup for a procedure review. Returns approval_token after accept."
+    )
+)
+async def approve_procedure(review_id: str, ctx: Context) -> str:
+    preview = get_service().get_review(review_id)
+    if not preview.get("ok"):
+        return _json(preview)
+    if preview.get("verdict") == "deny":
+        return _json(
+            {
+                "ok": False,
+                "denied": True,
+                "review_id": review_id,
+                "error": {"code": "REVIEW_DENIED", "message": "Review verdict is deny"},
+            }
+        )
+    message = _format_write_approval_message(
+        step="Approve this stored procedure call (step 1 of 2)",
+        preview=preview,
+    )
+    denied = await _elicit_write_approval(ctx, message=message)
+    if denied is not None:
+        return _json({**denied, "review_id": review_id})
+    return _json(get_service().approve_procedure(review_id))
+
+
+@mcp.tool(
+    description=(
+        "Execute an approved CALL/EXEC once (second human popup). "
+        "Requires approval_token when approval_required."
+    )
+)
+async def execute_approved_procedure(
+    review_id: str,
+    ctx: Context,
+    approval_token: str | None = None,
+    timeout_ms: int | None = None,
+    max_rows: int | None = None,
+    params: list[Any] | None = None,
+    session_id: str | None = None,
+    client_key: str | None = None,
+) -> str:
+    preview = get_service().get_review(review_id)
+    if not preview.get("ok"):
+        return _json(preview)
+    message = _format_write_approval_message(
+        step="Confirm execute procedure (step 2 of 2) — this will run against the database",
+        preview=preview,
+    )
+    denied = await _elicit_write_approval(ctx, message=message)
+    if denied is not None:
+        return _json({**denied, "review_id": review_id})
+    return _json(
+        get_service().execute_approved_procedure(
+            review_id,
+            approval_token=approval_token,
+            timeout_ms=timeout_ms,
+            max_rows=max_rows,
+            params=params,
+            session_id=session_id,
+            client_key=client_key,
+        )
+    )
+
+
+@mcp.tool(description="Search immutable audit log by fingerprint, infra_id, and/or session_id.")
 def search_audit(
     fingerprint: str | None = None,
     infra_id: str | None = None,
+    session_id: str | None = None,
     limit: int = 50,
 ) -> str:
     return _json(
         get_service().search_audit(
-            fingerprint=fingerprint, infra_id=infra_id, limit=limit
+            fingerprint=fingerprint,
+            infra_id=infra_id,
+            session_id=session_id,
+            limit=limit,
         )
     )
 
@@ -435,7 +602,7 @@ def _wire_http_apps() -> None:
         return
     from starlette.routing import Route
 
-    admin_app = create_admin_app()
+    admin_app = create_admin_app(on_policy_reload=lambda: get_service().reload_policy())
     original_http = mcp.streamable_http_app
     original_sse = mcp.sse_app
 
@@ -501,7 +668,7 @@ def _start_admin_sidecar(host: str, preferred_port: int) -> int | None:
             port,
         )
 
-    admin_app = create_admin_app()
+    admin_app = create_admin_app(on_policy_reload=lambda: get_service().reload_policy())
     url = admin_ui_url(host, port)
     url_path = persist_admin_url(host, port)
 

@@ -45,14 +45,28 @@ class CircuitBreakerConfig:
         return {'enabled': self.enabled, 'error_threshold': self.error_threshold, 'window_seconds': self.window_seconds, 'cooldown_seconds': self.cooldown_seconds}
 
 @dataclass(frozen=True)
+class ProcedureHardeningConfig:
+    require_scale_check: bool = True
+
+    def public_dict(self) -> dict[str, Any]:
+        return {'require_scale_check': self.require_scale_check}
+
+@dataclass(frozen=True)
 class HardeningConfig:
     allowlists: AllowlistConfig = field(default_factory=AllowlistConfig)
     redaction: RedactionConfig = field(default_factory=RedactionConfig)
     audit: AuditConfig = field(default_factory=AuditConfig)
     circuit_breaker: CircuitBreakerConfig = field(default_factory=CircuitBreakerConfig)
+    procedures: ProcedureHardeningConfig = field(default_factory=ProcedureHardeningConfig)
 
     def public_dict(self) -> dict[str, Any]:
-        return {'allowlists': self.allowlists.public_dict(), 'redaction': self.redaction.public_dict(), 'audit': self.audit.public_dict(), 'circuit_breaker': self.circuit_breaker.public_dict()}
+        return {
+            'allowlists': self.allowlists.public_dict(),
+            'redaction': self.redaction.public_dict(),
+            'audit': self.audit.public_dict(),
+            'circuit_breaker': self.circuit_breaker.public_dict(),
+            'procedures': self.procedures.public_dict(),
+        }
 
 def parse_hardening(raw: dict[str, Any] | None) -> HardeningConfig:
     raw = raw or {}
@@ -60,6 +74,7 @@ def parse_hardening(raw: dict[str, Any] | None) -> HardeningConfig:
     rd = raw.get('redaction') or {}
     au = raw.get('audit') or {}
     cb = raw.get('circuit_breaker') or {}
+    pr = raw.get('procedures') or {}
     procs = tuple((str(x).lower() for x in al.get('procedures') or []))
     cols = rd.get('column_names')
     if cols is None:
@@ -68,7 +83,29 @@ def parse_hardening(raw: dict[str, Any] | None) -> HardeningConfig:
         col_tuple = tuple((str(x).lower() for x in cols))
     patterns = tuple((str(x) for x in rd.get('value_patterns') or []))
     backend = str(au.get('backend') or 'postgres')
-    return HardeningConfig(allowlists=AllowlistConfig(enabled=bool(al.get('enabled', True)), deny_unknown_procedures=bool(al.get('deny_unknown_procedures', True)), procedures=procs), redaction=RedactionConfig(enabled=bool(rd.get('enabled', True)), mask=str(rd.get('mask', '***')), column_names=col_tuple, value_patterns=patterns), audit=AuditConfig(enabled=bool(au.get('enabled', True)), backend=backend), circuit_breaker=CircuitBreakerConfig(enabled=bool(cb.get('enabled', True)), error_threshold=int(cb.get('error_threshold', 10)), window_seconds=int(cb.get('window_seconds', 60)), cooldown_seconds=int(cb.get('cooldown_seconds', 30))))
+    return HardeningConfig(
+        allowlists=AllowlistConfig(
+            enabled=bool(al.get('enabled', True)),
+            deny_unknown_procedures=bool(al.get('deny_unknown_procedures', True)),
+            procedures=procs,
+        ),
+        redaction=RedactionConfig(
+            enabled=bool(rd.get('enabled', True)),
+            mask=str(rd.get('mask', '***')),
+            column_names=col_tuple,
+            value_patterns=patterns,
+        ),
+        audit=AuditConfig(enabled=bool(au.get('enabled', True)), backend=backend),
+        circuit_breaker=CircuitBreakerConfig(
+            enabled=bool(cb.get('enabled', True)),
+            error_threshold=int(cb.get('error_threshold', 10)),
+            window_seconds=int(cb.get('window_seconds', 60)),
+            cooldown_seconds=int(cb.get('cooldown_seconds', 30)),
+        ),
+        procedures=ProcedureHardeningConfig(
+            require_scale_check=bool(pr.get('require_scale_check', True)),
+        ),
+    )
 
 # Bare / quoted identifiers; doubled quotes inside "..." / `...` are part of the name.
 # Lookahead accepts EXEC name args without parentheses (SQL Server style).

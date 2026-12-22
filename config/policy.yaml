@@ -26,6 +26,9 @@ hardening:
     enabled: true
     deny_unknown_procedures: true
     procedures: []
+  procedures:
+    # When true, submit_procedure_for_review runs EXPLAIN/scale check before approval.
+    require_scale_check: true
   redaction:
     enabled: true
     mask: '***'
